@@ -1,0 +1,10 @@
+[package]
+name = "open-ledger-client"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "BookKeeper-style ledger client for open-ledger bookies"
+readme = "README.md"
+authors = ["open-ledger contributors"]
+
+[dependencies]
