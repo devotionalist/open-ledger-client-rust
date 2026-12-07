@@ -1,7 +1,7 @@
 //! In-process bookie with the same add / fence / recovery-add rules as open-ledger.
 //!
-//! Not durable. Use it in tests and single-process embeds. A real deployment
-//! implements [`crate::Bookie`] with RPC to openledgerd.
+//! Not durable. Use it in tests and single-process embeds. Production points
+//! [`crate::GrpcBookie`] at openledgerd.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;

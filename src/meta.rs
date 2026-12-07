@@ -1,4 +1,5 @@
-//! Ledger metadata interface. Production metadata is open-message; [`MemoryMetaStore`] is for tests.
+//! Ledger metadata interface. [`MemoryMetaStore`] is for tests / traffic;
+//! production brokers plug in Oxia (or equivalent CAS) behind [`LedgerMetaStore`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;

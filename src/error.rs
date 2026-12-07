@@ -38,6 +38,54 @@ pub enum Error {
     NotEnoughBookies,
     /// Invalid quorum, ensemble, key, or entry argument.
     InvalidArgument(String),
+    /// Bookie RPC / transport failure without a structured [`BookieError`](crate::pb::BookieError).
+    Internal(String),
+}
+
+impl Error {
+    /// Stable kind tag for traffic / fault scripts (mirrors Go `KindOf`).
+    pub fn kind(&self) -> ErrorKind {
+        match self {
+            Error::AlreadyExists(_) => ErrorKind::AlreadyExists,
+            Error::NotFound(_) => ErrorKind::NotFound,
+            Error::NoSuchEntry { .. } => ErrorKind::NoSuchEntry,
+            Error::Conflict { .. } => ErrorKind::Conflict,
+            Error::Fenced(_) => ErrorKind::Fenced,
+            Error::Unauthorized(_) => ErrorKind::Unauthorized,
+            Error::VersionConflict(_) => ErrorKind::VersionConflict,
+            Error::MetaConflict(_) => ErrorKind::MetaConflict,
+            Error::NotEnoughBookies => ErrorKind::NotEnoughBookies,
+            Error::InvalidArgument(_) => ErrorKind::InvalidArgument,
+            Error::Internal(_) => ErrorKind::Internal,
+        }
+    }
+}
+
+/// Discriminant for [`Error`] without payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    /// [`Error::AlreadyExists`].
+    AlreadyExists,
+    /// [`Error::NotFound`].
+    NotFound,
+    /// [`Error::NoSuchEntry`].
+    NoSuchEntry,
+    /// [`Error::Conflict`].
+    Conflict,
+    /// [`Error::Fenced`].
+    Fenced,
+    /// [`Error::Unauthorized`].
+    Unauthorized,
+    /// [`Error::VersionConflict`].
+    VersionConflict,
+    /// [`Error::MetaConflict`].
+    MetaConflict,
+    /// [`Error::NotEnoughBookies`].
+    NotEnoughBookies,
+    /// [`Error::InvalidArgument`].
+    InvalidArgument,
+    /// [`Error::Internal`].
+    Internal,
 }
 
 impl fmt::Display for Error {
@@ -59,6 +107,7 @@ impl fmt::Display for Error {
             Error::MetaConflict(msg) => write!(f, "metadata conflict: {msg}"),
             Error::NotEnoughBookies => write!(f, "not enough bookies for quorum"),
             Error::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
+            Error::Internal(msg) => write!(f, "internal: {msg}"),
         }
     }
 }

@@ -1,6 +1,11 @@
 //! Pipelined ledger writer with pending-add / ensemble-change reconciliation (BK #4924).
+//!
+//! Prefer [`PipelineWriter`] so one client can fill bookie journal batches: [`PipelineWriter::submit`]
+//! starts the write-set append in the background; [`PipelineWriter::confirm`] joins Qa.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
 
 use crate::bookie::Bookie;
 use crate::client::{
@@ -11,29 +16,41 @@ use crate::error::{Error, Result};
 use crate::meta::{LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, EntryId, LedgerId, MetaState, Quorum};
 
-/// Tracks in-flight appends so an ensemble change cannot retarget entries that
-/// already left the writer (BK #4194 / #4924).
+/// Borrowed view of an owned bookie map for sync quorum helpers.
+pub fn bookie_refs(map: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId, &dyn Bookie> {
+    map.iter()
+        .map(|(id, bookie)| (id.clone(), bookie.as_ref() as &dyn Bookie))
+        .collect()
+}
+
+/// Pipelined single-writer handle (preferred for throughput).
+///
+/// [`Self::submit`] records the entry as pending and starts the write-set append on a
+/// background thread; [`Self::confirm`] joins Qa then advances LAC contiguously.
+/// Ensemble change is blocked while any add is pending (BK #4194 / #4924).
 pub struct PipelineWriter<'a> {
     metas: &'a dyn LedgerMetaStore,
-    bookies: &'a HashMap<BookieId, &'a dyn Bookie>,
+    bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>>,
     meta: LedgerMeta,
     next: EntryId,
     lac: i64,
     pending: BTreeSet<EntryId>,
     completed: BTreeSet<EntryId>,
+    inflight: HashMap<EntryId, Receiver<Result<usize>>>,
 }
 
 impl<'a> PipelineWriter<'a> {
     /// Create metadata + bookie storage and return a writer at entry 0.
     pub fn create(
         metas: &'a dyn LedgerMetaStore,
-        bookies: &'a HashMap<BookieId, &'a dyn Bookie>,
+        bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>>,
         ledger_id: LedgerId,
         quorum: Quorum,
         ensemble: Ensemble,
         master_key: &[u8],
     ) -> Result<Self> {
-        let meta = create_open_ledger(metas, bookies, ledger_id, quorum, ensemble, master_key)?;
+        let refs = bookie_refs(&bookies);
+        let meta = create_open_ledger(metas, &refs, ledger_id, quorum, ensemble, master_key)?;
         Ok(Self {
             metas,
             bookies,
@@ -42,6 +59,7 @@ impl<'a> PipelineWriter<'a> {
             lac: -1,
             pending: BTreeSet::new(),
             completed: BTreeSet::new(),
+            inflight: HashMap::new(),
         })
     }
 
@@ -72,7 +90,7 @@ impl<'a> PipelineWriter<'a> {
         Ok(id)
     }
 
-    /// Assign an entry id, mark it pending, and send to the current write set.
+    /// Assign an entry id, mark it pending, and start the write-set append in the background.
     pub fn submit(&mut self, payload: &[u8]) -> Result<EntryId> {
         if self.meta.state != MetaState::Open {
             return Err(Error::InvalidArgument(
@@ -84,23 +102,41 @@ impl<'a> PipelineWriter<'a> {
         self.next = entry_id
             .checked_add(1)
             .ok_or_else(|| Error::InvalidArgument("entry id overflow".into()))?;
-        match append_entry(self.bookies, &self.meta, entry_id, self.lac, payload) {
-            Ok(_) => Ok(entry_id),
-            Err(err) => {
-                self.pending.remove(&entry_id);
-                self.next = entry_id;
-                Err(err)
-            }
-        }
+
+        let bookies = Arc::clone(&self.bookies);
+        let meta = self.meta.clone();
+        let lac = self.lac;
+        let payload = payload.to_vec();
+        let (tx, rx) = mpsc::channel();
+        self.inflight.insert(entry_id, rx);
+        std::thread::spawn(move || {
+            let refs = bookie_refs(&bookies);
+            let res = append_entry(&refs, &meta, entry_id, lac, &payload);
+            let _ = tx.send(res);
+        });
+        Ok(entry_id)
     }
 
-    /// Mark a previously submitted entry confirmed and advance LAC contiguously.
+    /// Wait for a submitted entry's Qa, then advance LAC contiguously.
     pub fn confirm(&mut self, entry_id: EntryId) -> Result<i64> {
-        if !self.pending.remove(&entry_id) {
+        if !self.pending.contains(&entry_id) {
             return Err(Error::InvalidArgument(format!(
                 "entry {entry_id} is not pending"
             )));
         }
+        let rx = self.inflight.remove(&entry_id).ok_or_else(|| {
+            Error::InvalidArgument(format!("entry {entry_id} has no in-flight append"))
+        })?;
+        let res = rx.recv().unwrap_or_else(|_| {
+            Err(Error::Internal(
+                "pipeline append worker dropped result".into(),
+            ))
+        });
+        if let Err(err) = res {
+            self.pending.remove(&entry_id);
+            return Err(err);
+        }
+        self.pending.remove(&entry_id);
         self.completed.insert(entry_id);
         self.lac = advance_lac(self.lac, &self.completed);
         self.completed.retain(|id| (*id as i64) > self.lac);
@@ -113,6 +149,9 @@ impl<'a> PipelineWriter<'a> {
             return Err(Error::InvalidArgument(format!(
                 "entry {entry_id} is not pending"
             )));
+        }
+        if let Some(rx) = self.inflight.remove(&entry_id) {
+            let _ = rx.recv();
         }
         Ok(())
     }
@@ -133,8 +172,9 @@ impl<'a> PipelineWriter<'a> {
             .fragments
             .last()
             .ok_or_else(|| Error::InvalidArgument("ledger has no fragments".into()))?;
+        let refs = bookie_refs(&self.bookies);
         create_ledger_on_ensemble(
-            self.bookies,
+            &refs,
             &newest.ensemble,
             self.meta.ledger_id,
             &meta.master_key,
@@ -156,6 +196,15 @@ impl<'a> PipelineWriter<'a> {
     }
 }
 
+impl Drop for PipelineWriter<'_> {
+    fn drop(&mut self) {
+        let ids: Vec<_> = self.inflight.keys().copied().collect();
+        for id in ids {
+            let _ = self.abandon(id);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,36 +214,33 @@ mod tests {
     const KEY: &[u8] = b"k";
 
     struct Cluster {
-        bookies: Vec<MemoryBookie>,
+        bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>>,
         ids: Vec<BookieId>,
     }
 
     impl Cluster {
         fn new(n: usize) -> Self {
-            Self {
-                bookies: (0..n).map(|_| MemoryBookie::new()).collect(),
-                ids: (0..n).map(|i| format!("b{i}")).collect(),
-            }
-        }
-
-        fn map(&self) -> HashMap<BookieId, &dyn Bookie> {
-            self.ids
+            let ids: Vec<_> = (0..n).map(|i| format!("b{i}")).collect();
+            let bookies: HashMap<BookieId, Arc<dyn Bookie>> = ids
                 .iter()
                 .cloned()
-                .zip(self.bookies.iter().map(|b| b as &dyn Bookie))
-                .collect()
+                .map(|id| (id, Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>))
+                .collect();
+            Self {
+                bookies: Arc::new(bookies),
+                ids,
+            }
         }
     }
 
     #[test]
     fn ensemble_change_blocked_while_pending() {
         let cluster = Cluster::new(4);
-        let map = cluster.map();
         let metas = MemoryMetaStore::new();
         let first: Ensemble = cluster.ids[..3].to_vec();
         let mut w = PipelineWriter::create(
             &metas,
-            &map,
+            Arc::clone(&cluster.bookies),
             1,
             Quorum {
                 e: 3,
@@ -218,18 +264,17 @@ mod tests {
         w.change_ensemble(next).unwrap();
         let e2 = w.append(b"c").unwrap();
         assert_eq!(e2, 2);
-        assert!(cluster.bookies[0].read_entry(1, 2).is_err());
-        assert_eq!(cluster.bookies[3].read_entry(1, 2).unwrap().payload, b"c");
+        assert!(cluster.bookies["b0"].read_entry(1, 2).is_err());
+        assert_eq!(cluster.bookies["b3"].read_entry(1, 2).unwrap().payload, b"c");
     }
 
     #[test]
     fn confirm_out_of_order_does_not_skip_lac() {
         let cluster = Cluster::new(3);
-        let map = cluster.map();
         let metas = MemoryMetaStore::new();
         let mut w = PipelineWriter::create(
             &metas,
-            &map,
+            Arc::clone(&cluster.bookies),
             1,
             Quorum {
                 e: 3,

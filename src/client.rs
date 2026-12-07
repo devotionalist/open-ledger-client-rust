@@ -3,6 +3,7 @@
 //! These run in the broker. One bookie cannot seal the ledger tail.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::mpsc;
 
 use crate::bookie::Bookie;
 use crate::distribution::{fragment_for, write_quorum_covered, write_set};
@@ -11,6 +12,133 @@ use crate::meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quorum};
 
 const CAS_ATTEMPTS: usize = 16;
+
+/// Whether [`parallel_race`] should keep collecting replies or stop early.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RaceDecision {
+    Continue,
+    Done,
+}
+
+/// Contact each present target on a scoped thread; join all before return.
+fn parallel_on<T: Send>(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    op: impl Fn(&dyn Bookie) -> T + Sync,
+) -> Vec<(BookieId, T)> {
+    std::thread::scope(|scope| {
+        let op = &op;
+        let mut handles = Vec::with_capacity(targets.len());
+        for id in targets {
+            let Some(bookie) = bookies.get(id) else {
+                continue;
+            };
+            let bookie = *bookie;
+            let id = id.clone();
+            handles.push(scope.spawn(move || (id, op(bookie))));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("bookie parallel join"))
+            .collect()
+    })
+}
+
+/// Race contacts; `decide` runs after each reply. On [`RaceDecision::Done`], stop
+/// waiting for further replies (stragglers still join before return).
+fn parallel_race<T: Send, R>(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    op: impl Fn(&dyn Bookie) -> T + Sync,
+    mut decide: impl FnMut(BookieId, T, &mut R) -> RaceDecision,
+    mut state: R,
+) -> R {
+    std::thread::scope(|scope| {
+        let op = &op;
+        let (tx, rx) = mpsc::channel();
+        let mut launched = 0usize;
+        for id in targets {
+            let Some(bookie) = bookies.get(id) else {
+                continue;
+            };
+            let bookie = *bookie;
+            let id = id.clone();
+            let tx = tx.clone();
+            scope.spawn(move || {
+                let _ = tx.send((id, op(bookie)));
+            });
+            launched += 1;
+        }
+        drop(tx);
+        for _ in 0..launched {
+            let Ok((id, value)) = rx.recv() else {
+                break;
+            };
+            if matches!(decide(id, value, &mut state), RaceDecision::Done) {
+                break;
+            }
+        }
+        state
+    })
+}
+
+/// Conclude as soon as `Qa` acks or a hard error is known.
+fn race_write_acks(
+    bookies: &HashMap<BookieId, &dyn Bookie>,
+    targets: &[BookieId],
+    ledger_id: LedgerId,
+    qa: usize,
+    op: impl Fn(&dyn Bookie) -> Result<()> + Sync,
+) -> Result<usize> {
+    struct Acc {
+        acks: usize,
+        saw_fence: bool,
+        hard_err: Option<Error>,
+    }
+    let Acc {
+        acks,
+        saw_fence,
+        hard_err,
+    } = parallel_race(
+        bookies,
+        targets,
+        op,
+        |_id, res, acc: &mut Acc| match res {
+            Ok(()) => {
+                acc.acks += 1;
+                if acc.acks >= qa {
+                    RaceDecision::Done
+                } else {
+                    RaceDecision::Continue
+                }
+            }
+            Err(Error::Fenced(_)) => {
+                acc.saw_fence = true;
+                RaceDecision::Continue
+            }
+            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => {
+                acc.hard_err = Some(e);
+                RaceDecision::Done
+            }
+            Err(_) => RaceDecision::Continue,
+        },
+        Acc {
+            acks: 0,
+            saw_fence: false,
+            hard_err: None,
+        },
+    );
+    if let Some(err) = hard_err {
+        return Err(err);
+    }
+    if acks >= qa {
+        Ok(acks)
+    } else if saw_fence {
+        Err(Error::Fenced(ledger_id))
+    } else {
+        Err(Error::NotEnoughBookies)
+    }
+}
 
 /// Move LastAddConfirmed only through a contiguous confirmed prefix.
 pub fn advance_lac(lac: i64, completed: &BTreeSet<EntryId>) -> i64 {
@@ -65,7 +193,7 @@ pub fn create_open_ledger(
     Ok(stored)
 }
 
-/// `createLedger` on each bookie in `ensemble`.
+/// `createLedger` on each bookie in `ensemble` (in parallel).
 pub fn create_ledger_on_ensemble(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     ensemble: &[BookieId],
@@ -73,13 +201,21 @@ pub fn create_ledger_on_ensemble(
     master_key: &[u8],
 ) -> Result<()> {
     for id in ensemble {
-        let bookie = bookies.get(id).ok_or(Error::NotEnoughBookies)?;
-        bookie.create_ledger(ledger_id, master_key)?;
+        if !bookies.contains_key(id) {
+            return Err(Error::NotEnoughBookies);
+        }
+    }
+    for (_, res) in parallel_on(bookies, ensemble, |bookie| {
+        bookie.create_ledger(ledger_id, master_key)
+    }) {
+        res?;
     }
     Ok(())
 }
 
 /// Append one entry to its write quorum. `Ok` is the number of journal acks (`>= Qa`).
+///
+/// Contacts write-set bookies in parallel and concludes once `Qa` acks (or a hard error).
 pub fn append_entry(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     meta: &LedgerMeta,
@@ -97,35 +233,13 @@ pub fn append_entry(
         meta.quorum.qw,
         entry_id,
     )?;
-    let mut acks = 0usize;
-    let mut saw_fence = false;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
-            continue;
-        };
-        match bookie.add_entry(meta.ledger_id, entry_id, lac, payload, &meta.master_key) {
-            Ok(()) => acks += 1,
-            Err(Error::Fenced(_)) => saw_fence = true,
-            Err(Error::Conflict {
-                ledger_id,
-                entry_id,
-            }) => {
-                return Err(Error::Conflict {
-                    ledger_id,
-                    entry_id,
-                });
-            }
-            Err(Error::Unauthorized(id)) => return Err(Error::Unauthorized(id)),
-            Err(_) => {}
-        }
-    }
-    if acks >= meta.quorum.qa as usize {
-        return Ok(acks);
-    }
-    if saw_fence {
-        return Err(Error::Fenced(meta.ledger_id));
-    }
-    Err(Error::NotEnoughBookies)
+    race_write_acks(
+        bookies,
+        &targets,
+        meta.ledger_id,
+        meta.quorum.qa as usize,
+        |bookie| bookie.add_entry(meta.ledger_id, entry_id, lac, payload, &meta.master_key),
+    )
 }
 
 /// Read one entry from its write set. One matching copy is enough.
@@ -393,31 +507,64 @@ fn recover_once(
 }
 
 fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<()> {
-    let mut fenced = HashSet::new();
     let mut seen = HashSet::new();
+    let mut targets = Vec::new();
     for fragment in &meta.fragments {
         for id in &fragment.ensemble {
-            if !seen.insert(id.clone()) {
-                continue;
+            if seen.insert(id.clone()) {
+                targets.push(id.clone());
             }
-            let Some(bookie) = bookies.get(id) else {
-                continue;
-            };
-            match bookie.fence_ledger(meta.ledger_id, &meta.master_key) {
+        }
+    }
+    struct Acc {
+        fenced: HashSet<BookieId>,
+        hard_err: Option<Error>,
+        covered: bool,
+    }
+    let Acc {
+        hard_err,
+        covered,
+        ..
+    } = parallel_race(
+        bookies,
+        &targets,
+        |bookie| bookie.fence_ledger(meta.ledger_id, &meta.master_key),
+        |id, res, acc: &mut Acc| {
+            match res {
                 Ok(()) => {
-                    fenced.insert(id.clone());
+                    acc.fenced.insert(id);
                 }
-                Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(meta.ledger_id)),
+                Err(Error::Unauthorized(_)) => {
+                    acc.hard_err = Some(Error::Unauthorized(meta.ledger_id));
+                    return RaceDecision::Done;
+                }
                 Err(_) => {}
             }
-        }
+            let ok = meta
+                .fragments
+                .iter()
+                .all(|frag| write_quorum_covered(&frag.ensemble, meta.quorum, &acc.fenced));
+            if ok {
+                acc.covered = true;
+                RaceDecision::Done
+            } else {
+                RaceDecision::Continue
+            }
+        },
+        Acc {
+            fenced: HashSet::new(),
+            hard_err: None,
+            covered: false,
+        },
+    );
+    if let Some(err) = hard_err {
+        return Err(err);
     }
-    for fragment in &meta.fragments {
-        if !write_quorum_covered(&fragment.ensemble, meta.quorum, &fenced) {
-            return Err(Error::NotEnoughBookies);
-        }
+    if covered {
+        Ok(())
+    } else {
+        Err(Error::NotEnoughBookies)
     }
-    Ok(())
 }
 
 fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Result<i64> {
@@ -426,13 +573,13 @@ fn max_lac(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta) -> Resul
         .last()
         .ok_or_else(|| Error::InvalidArgument("ledger has no fragments".into()))?
         .ensemble;
+    let results = parallel_on(bookies, ensemble, |bookie| {
+        bookie.read_last_confirmed(meta.ledger_id)
+    });
     let mut heard = 0usize;
     let mut max_lac = -1i64;
-    for id in ensemble {
-        let Some(bookie) = bookies.get(id) else {
-            continue;
-        };
-        match bookie.read_last_confirmed(meta.ledger_id) {
+    for (_, res) in results {
+        match res {
             Ok(lac) => {
                 heard += 1;
                 if lac > max_lac {
@@ -499,21 +646,26 @@ fn probe_entry(
     let mut found: Option<Entry> = None;
     let mut any_down = false;
     let mut any_absence = false;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
+    let mut missing = 0usize;
+    for id in &targets {
+        if !bookies.contains_key(id) {
+            missing += 1;
             any_down = true;
-            continue;
-        };
+        }
+    }
+    let results = parallel_on(bookies, &targets, |bookie| {
         if fence {
             if let Err(err) = bookie.fence_ledger(meta.ledger_id, &meta.master_key) {
-                if matches!(err, Error::Unauthorized(_)) {
-                    return Err(Error::Unauthorized(meta.ledger_id));
-                }
-                any_down = true;
-                continue;
+                return Err(err);
             }
         }
-        match bookie.read_entry(meta.ledger_id, entry_id) {
+        bookie.read_entry(meta.ledger_id, entry_id)
+    });
+    if results.len() + missing < targets.len() {
+        any_down = true;
+    }
+    for (_, res) in results {
+        match res {
             Ok(entry) => {
                 if let Some(previous) = &found {
                     if previous.payload != entry.payload {
@@ -526,6 +678,7 @@ fn probe_entry(
                     found = Some(entry);
                 }
             }
+            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(meta.ledger_id)),
             Err(Error::NoSuchEntry { .. } | Error::NotFound(_)) => any_absence = true,
             Err(_) => any_down = true,
         }
@@ -549,36 +702,22 @@ fn repair(
         meta.quorum.qw,
         entry.entry_id,
     )?;
-    let mut acks = 0usize;
-    for id in targets {
-        let Some(bookie) = bookies.get(&id) else {
-            continue;
-        };
-        match bookie.recovery_add_entry(
-            meta.ledger_id,
-            entry.entry_id,
-            entry.lac,
-            &entry.payload,
-            &meta.master_key,
-        ) {
-            Ok(()) => acks += 1,
-            Err(Error::Conflict {
-                ledger_id,
-                entry_id,
-            }) => {
-                return Err(Error::Conflict {
-                    ledger_id,
-                    entry_id,
-                });
-            }
-            Err(_) => {}
-        }
-    }
-    if acks < meta.quorum.qa as usize {
-        Err(Error::NotEnoughBookies)
-    } else {
-        Ok(())
-    }
+    race_write_acks(
+        bookies,
+        &targets,
+        meta.ledger_id,
+        meta.quorum.qa as usize,
+        |bookie| {
+            bookie.recovery_add_entry(
+                meta.ledger_id,
+                entry.entry_id,
+                entry.lac,
+                &entry.payload,
+                &meta.master_key,
+            )
+        },
+    )
+    .map(|_| ())
 }
 
 #[cfg(test)]

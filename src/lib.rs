@@ -1,28 +1,40 @@
 //! BookKeeper-style client for [open-ledger](https://github.com/devotionalist/open-ledger) bookies.
 //!
 //! The client chooses write quorums, waits for Qa journal acks, fences, and
-//! recovers the tail. It does not store entries. Point [`Bookie`] at openledgerd
-//! (in-process [`MemoryBookie`] until the RPC stub exists).
+//! recovers the tail. It does not store entries. Point [`GrpcBookie`] at
+//! openledgerd, or use [`MemoryBookie`] for in-process tests.
 
 #![deny(missing_docs)]
 
 mod bookie;
+mod bookie_async;
 mod client;
 mod distribution;
 mod error;
+mod grpc_bookie;
 mod memory;
 mod meta;
 mod types;
 mod writer;
 
 pub use bookie::Bookie;
+pub use bookie_async::{
+    AsyncFromSync, BoolDone, BookieAsync, Done, EntriesDone, EntryDone, IDsDone, Int64Done,
+    SyncBookie,
+};
 pub use client::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
     create_open_ledger, read_entry, recover_ledger, LedgerWriter,
 };
 pub use distribution::{fragment_for, write_quorum_covered, write_set};
-pub use error::{Error, Result};
+pub use error::{Error, ErrorKind, Result};
+pub use grpc_bookie::{dial_bookie, dial_bookie_with_options, DialOptions, GrpcBookie};
 pub use memory::MemoryBookie;
 pub use meta::{LedgerMeta, LedgerMetaStore, MemoryMetaStore};
 pub use types::{BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, MetaState, Quorum};
-pub use writer::PipelineWriter;
+pub use writer::{bookie_refs, PipelineWriter};
+
+/// Generated Bookie protobuf / gRPC types.
+pub mod pb {
+    pub use crate::grpc_bookie::pb::*;
+}
