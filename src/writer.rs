@@ -43,14 +43,39 @@ fn pipe_pool() -> &'static Sender<PipeJob> {
             std::thread::Builder::new()
                 .name(format!("ol-client-pipe-{i}"))
                 .spawn(move || {
-                    while let Ok(job) = rx.lock().expect("pipe pool rx").recv() {
-                        job();
+                    // Hold the recv mutex only while taking a job — never across
+                    // `job()` (bookie gRPC), or the pool collapses to one worker.
+                    loop {
+                        let job = {
+                            let guard = rx.lock().expect("pipe pool rx");
+                            guard.recv()
+                        };
+                        match job {
+                            Ok(job) => job(),
+                            Err(_) => break,
+                        }
                     }
                 })
                 .expect("spawn pipe pool worker");
         }
         tx
     })
+}
+
+/// Run `job` on the shared pipeline worker pool (same pool as [`PipelineWriter::submit`]).
+///
+/// Use this from async adapters that already own entry-id / LAC state and only need
+/// the write-set append off the Tokio worker — without spawning one OS thread per entry.
+///
+/// Steps:
+/// 1. Box `job` and send it on the process-wide pipe pool channel.
+/// 2. A pool worker pops and runs it (blocking gRPC/bookie I/O is expected).
+///
+/// Returns `Internal` if the pool channel is closed.
+pub fn schedule_pipe_job(job: impl FnOnce() + Send + 'static) -> Result<()> {
+    pipe_pool()
+        .send(Box::new(job))
+        .map_err(|_| Error::Internal("pipeline worker pool closed".into()))
 }
 
 /// One-shot result cell filled by a pipe-pool job; join via [`PipeSlot::wait`].

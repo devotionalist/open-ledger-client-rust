@@ -32,7 +32,7 @@ pub use grpc_bookie::{dial_bookie, dial_bookie_with_options, DialOptions, GrpcBo
 pub use memory::MemoryBookie;
 pub use meta::{LedgerMeta, LedgerMetaStore, MemoryMetaStore};
 pub use types::{BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, MetaState, Quorum};
-pub use writer::{bookie_refs, PipelineWriter};
+pub use writer::{bookie_refs, schedule_pipe_job, PipelineWriter};
 
 /// Generated Bookie protobuf / gRPC types.
 pub mod pb {
