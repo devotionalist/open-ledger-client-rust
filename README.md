@@ -43,7 +43,7 @@ writer.append(b"hello").unwrap();
 writer.close().unwrap();
 ```
 
-Pipeline（`submit` 后台发 write-set；pending 未清空时换 ensemble 会失败）：
+Pipeline（`submit` 投到共享 pipe 线程池发 write-set，避免每条 `spawn`；pending 未清空时换 ensemble 会失败）：
 
 ```rust
 use std::sync::Arc;

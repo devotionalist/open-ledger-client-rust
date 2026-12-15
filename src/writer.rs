@@ -1,11 +1,12 @@
 //! Pipelined ledger writer with pending-add / ensemble-change reconciliation (BK #4924).
 //!
 //! Prefer [`PipelineWriter`] so one client can fill bookie journal batches: [`PipelineWriter::submit`]
-//! starts the write-set append in the background; [`PipelineWriter::confirm`] joins Qa.
+//! schedules the write-set append on a **shared worker pool** (not one OS thread per entry);
+//! [`PipelineWriter::confirm`] joins Qa.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::mpsc::{self, Receiver};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::bookie::Bookie;
 use crate::client::{
@@ -23,10 +24,67 @@ pub fn bookie_refs(map: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId
         .collect()
 }
 
+type PipeJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Process-wide worker pool for [`PipelineWriter::submit`].
+///
+/// Sized for remote gRPC waits (many in-flight adds block on bookie RTT): roughly
+/// `max(64, 4×CPU)`, not one OS thread per entry.
+fn pipe_pool() -> &'static Sender<PipeJob> {
+    static POOL: OnceLock<Sender<PipeJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PipeJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let n = std::thread::available_parallelism()
+            .map(|p| p.get().saturating_mul(4).max(64))
+            .unwrap_or(64);
+        for i in 0..n {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("ol-client-pipe-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.lock().expect("pipe pool rx").recv() {
+                        job();
+                    }
+                })
+                .expect("spawn pipe pool worker");
+        }
+        tx
+    })
+}
+
+/// One-shot result cell filled by a pipe-pool job; join via [`PipeSlot::wait`].
+struct PipeSlot<T> {
+    value: Mutex<Option<T>>,
+    cv: std::sync::Condvar,
+}
+
+impl<T> PipeSlot<T> {
+    fn new() -> Self {
+        Self {
+            value: Mutex::new(None),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    fn set(&self, v: T) {
+        *self.value.lock().expect("pipe slot") = Some(v);
+        self.cv.notify_one();
+    }
+
+    fn wait(self: &Arc<Self>) -> T {
+        let mut g = self.value.lock().expect("pipe slot");
+        while g.is_none() {
+            g = self.cv.wait(g).expect("pipe slot cv");
+        }
+        g.take().expect("pipe slot value")
+    }
+}
+
 /// Pipelined single-writer handle (preferred for throughput).
 ///
-/// [`Self::submit`] records the entry as pending and starts the write-set append on a
-/// background thread; [`Self::confirm`] joins Qa then advances LAC contiguously.
+/// [`Self::submit`] records the entry as pending and starts the write-set append on the
+/// shared pool; [`Self::confirm`] joins Qa then advances LAC contiguously.
 /// Ensemble change is blocked while any add is pending (BK #4194 / #4924).
 pub struct PipelineWriter<'a> {
     metas: &'a dyn LedgerMetaStore,
@@ -36,7 +94,8 @@ pub struct PipelineWriter<'a> {
     lac: i64,
     pending: BTreeSet<EntryId>,
     completed: BTreeSet<EntryId>,
-    inflight: HashMap<EntryId, Receiver<Result<usize>>>,
+    /// Background Qa waits started by [`Self::submit`].
+    inflight: HashMap<EntryId, Arc<PipeSlot<Result<usize>>>>,
 }
 
 impl<'a> PipelineWriter<'a> {
@@ -90,7 +149,7 @@ impl<'a> PipelineWriter<'a> {
         Ok(id)
     }
 
-    /// Assign an entry id, mark it pending, and start the write-set append in the background.
+    /// Assign an entry id, mark it pending, and start the write-set append on the shared pool.
     pub fn submit(&mut self, payload: &[u8]) -> Result<EntryId> {
         if self.meta.state != MetaState::Open {
             return Err(Error::InvalidArgument(
@@ -107,13 +166,15 @@ impl<'a> PipelineWriter<'a> {
         let meta = self.meta.clone();
         let lac = self.lac;
         let payload = payload.to_vec();
-        let (tx, rx) = mpsc::channel();
-        self.inflight.insert(entry_id, rx);
-        std::thread::spawn(move || {
-            let refs = bookie_refs(&bookies);
-            let res = append_entry(&refs, &meta, entry_id, lac, &payload);
-            let _ = tx.send(res);
-        });
+        let slot = Arc::new(PipeSlot::new());
+        let slot_job = Arc::clone(&slot);
+        pipe_pool()
+            .send(Box::new(move || {
+                let refs = bookie_refs(&bookies);
+                slot_job.set(append_entry(&refs, &meta, entry_id, lac, &payload));
+            }))
+            .map_err(|_| Error::Internal("pipeline worker pool closed".into()))?;
+        self.inflight.insert(entry_id, slot);
         Ok(entry_id)
     }
 
@@ -124,18 +185,7 @@ impl<'a> PipelineWriter<'a> {
                 "entry {entry_id} is not pending"
             )));
         }
-        let rx = self.inflight.remove(&entry_id).ok_or_else(|| {
-            Error::InvalidArgument(format!("entry {entry_id} has no in-flight append"))
-        })?;
-        let res = rx.recv().unwrap_or_else(|_| {
-            Err(Error::Internal(
-                "pipeline append worker dropped result".into(),
-            ))
-        });
-        if let Err(err) = res {
-            self.pending.remove(&entry_id);
-            return Err(err);
-        }
+        self.join_inflight(entry_id)?;
         self.pending.remove(&entry_id);
         self.completed.insert(entry_id);
         self.lac = advance_lac(self.lac, &self.completed);
@@ -150,10 +200,23 @@ impl<'a> PipelineWriter<'a> {
                 "entry {entry_id} is not pending"
             )));
         }
-        if let Some(rx) = self.inflight.remove(&entry_id) {
-            let _ = rx.recv();
+        if let Some(slot) = self.inflight.remove(&entry_id) {
+            let _ = slot.wait();
         }
         Ok(())
+    }
+
+    fn join_inflight(&mut self, entry_id: EntryId) -> Result<()> {
+        let slot = self.inflight.remove(&entry_id).ok_or_else(|| {
+            Error::InvalidArgument(format!("entry {entry_id} has no in-flight append"))
+        })?;
+        match slot.wait() {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                self.pending.remove(&entry_id);
+                Err(err)
+            }
+        }
     }
 
     /// Append a new fragment starting at the next unissued entry id.
@@ -210,6 +273,8 @@ mod tests {
     use super::*;
     use crate::memory::MemoryBookie;
     use crate::meta::MemoryMetaStore;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
 
     const KEY: &[u8] = b"k";
 
@@ -294,5 +359,112 @@ mod tests {
         assert_eq!(w.lac(), 0);
         w.confirm(b).unwrap();
         assert_eq!(w.lac(), 2);
+    }
+
+    /// Slow bookie in Qw=3 Qa=2: [`PipelineWriter::submit`] must return before the slow ack.
+    #[test]
+    fn submit_returns_before_slow_bookie_acks() {
+        #[derive(Default)]
+        struct GateBookie {
+            inner: MemoryBookie,
+            delay_ms: AtomicUsize,
+        }
+
+        impl Bookie for GateBookie {
+            fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.create_ledger(ledger_id, master_key)
+            }
+            fn add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                let d = self.delay_ms.load(Ordering::Relaxed);
+                if d > 0 {
+                    std::thread::sleep(Duration::from_millis(d as u64));
+                }
+                self.inner
+                    .add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn recovery_add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                self.inner
+                    .recovery_add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<crate::types::Entry> {
+                self.inner.read_entry(ledger_id, entry_id)
+            }
+            fn read_entries(
+                &self,
+                ledger_id: LedgerId,
+                from_entry_id: EntryId,
+                max: usize,
+            ) -> Result<Vec<crate::types::Entry>> {
+                self.inner.read_entries(ledger_id, from_entry_id, max)
+            }
+            fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+                self.inner.list_entries(ledger_id)
+            }
+            fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.fence_ledger(ledger_id, master_key)
+            }
+            fn set_explicit_lac(&self, ledger_id: LedgerId, lac: i64, master_key: &[u8]) -> Result<()> {
+                self.inner.set_explicit_lac(ledger_id, lac, master_key)
+            }
+            fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.read_last_confirmed(ledger_id)
+            }
+            fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.last_entry_id(ledger_id)
+            }
+            fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
+                self.inner.is_fenced(ledger_id)
+            }
+            fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+                self.inner.delete_ledger(ledger_id)
+            }
+        }
+
+        let slow = Arc::new(GateBookie {
+            inner: MemoryBookie::new(),
+            delay_ms: AtomicUsize::new(200),
+        });
+        let ids = vec!["b0".into(), "b1".into(), "b2".into()];
+        let bookies: Arc<HashMap<BookieId, Arc<dyn Bookie>>> = Arc::new(HashMap::from([
+            ("b0".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b1".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b2".into(), slow as Arc<dyn Bookie>),
+        ]));
+        let metas = MemoryMetaStore::new();
+        let mut w = PipelineWriter::create(
+            &metas,
+            bookies,
+            1,
+            Quorum {
+                e: 3,
+                qw: 3,
+                qa: 2,
+            },
+            ids,
+            KEY,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        let id = w.submit(b"x").unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(80),
+            "submit must not wait for the slow bookie: {:?}",
+            t0.elapsed()
+        );
+        w.confirm(id).unwrap();
     }
 }
