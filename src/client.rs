@@ -3,8 +3,9 @@
 //! These run in the broker. One bookie cannot seal the ledger tail.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::bookie::Bookie;
 use crate::distribution::{fragment_for, write_quorum_covered, write_set};
@@ -13,6 +14,94 @@ use crate::meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quorum};
 
 const CAS_ATTEMPTS: usize = 16;
+
+/// Env override for max concurrent Qw fanouts still draining after Qa return.
+const ENV_QW_TAIL: &str = "OPENLEDGER_QW_TAIL";
+
+/// Caps in-flight write-set fanouts whose Qw tails may outlive Qa return.
+///
+/// Acquire before spawning AddEntry workers; release when the last worker of that
+/// fanout finishes. Matches pipe-pool sizing by default (`max(128, 4×CPU)`) so
+/// early Qa return cannot flood bookies the way an unbounded race pool did.
+struct QwTailGate {
+    max: usize,
+    inflight: Mutex<usize>,
+    cv: Condvar,
+}
+
+impl QwTailGate {
+    fn new(max: usize) -> Self {
+        Self {
+            max: max.max(1),
+            inflight: Mutex::new(0),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// Block until a fanout slot is free, then take one.
+    fn acquire(&self) {
+        let mut g = self.inflight.lock().expect("qw tail gate");
+        while *g >= self.max {
+            g = self.cv.wait(g).expect("qw tail gate cv");
+        }
+        *g += 1;
+    }
+
+    /// Release one fanout slot and wake a waiter.
+    fn release(&self) {
+        let mut g = self.inflight.lock().expect("qw tail gate");
+        *g = g.saturating_sub(1);
+        self.cv.notify_one();
+    }
+}
+
+fn default_qw_tail_slots() -> usize {
+    std::thread::available_parallelism()
+        .map(|p| p.get().saturating_mul(4).max(128))
+        .unwrap_or(128)
+}
+
+fn qw_tail_gate() -> &'static QwTailGate {
+    static GATE: OnceLock<QwTailGate> = OnceLock::new();
+    GATE.get_or_init(|| {
+        let max = std::env::var(ENV_QW_TAIL)
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(default_qw_tail_slots);
+        QwTailGate::new(max)
+    })
+}
+
+type QwAckJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Shared workers for per-bookie AddEntry (avoids one `thread::spawn` per replica).
+fn qw_ack_pool() -> &'static std::sync::mpsc::Sender<QwAckJob> {
+    static POOL: OnceLock<std::sync::mpsc::Sender<QwAckJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<QwAckJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        // Enough workers to run Qw fanouts in parallel with the pipe pool.
+        let n = default_qw_tail_slots().saturating_mul(2).max(128);
+        for i in 0..n {
+            let rx = Arc::clone(&rx);
+            std::thread::Builder::new()
+                .name(format!("ol-qw-ack-{i}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx.lock().expect("qw ack pool rx");
+                        guard.recv()
+                    };
+                    match job {
+                        Ok(job) => job(),
+                        Err(_) => break,
+                    }
+                })
+                .expect("spawn qw ack pool worker");
+        }
+        tx
+    })
+}
 
 /// Borrowed `&dyn Bookie` view of an owned bookie map (for sync helpers that
 /// still take `&dyn Bookie`).
@@ -53,7 +142,10 @@ fn parallel_on<T: Send>(
     })
 }
 
-/// Race borrowed bookie handles on scoped threads (recovery / fence / Qw append).
+/// Race borrowed bookie handles on scoped threads (recovery / fence; joins all).
+///
+/// Hot append uses [`race_write_acks`] (Qa early return). This helper still joins
+/// every worker before return — preferred when correctness needs a quiescent set.
 ///
 /// Steps:
 /// 1. Spawn `op(bookie)` per present target inside `thread::scope`.
@@ -95,59 +187,93 @@ fn parallel_race_join<T: Send, R>(
     })
 }
 
-/// Conclude success at `Qa` (or a hard error); scoped join keeps Qw backpressure.
+/// Conclude success at `Qa` (or a hard error); Qw stragglers drain in the background.
 ///
-/// Uses [`parallel_race_join`] (not the process race pool) so AddEntry runs on
-/// threads owned by the pipe-pool worker — same shape as the ~1.1k QPS baseline,
-/// without an extra pool hop that inflated produce latency under load.
+/// Steps:
+/// 1. Acquire one [`QwTailGate`] slot (blocks when too many fanouts still have open Qw RPCs).
+/// 2. Schedule one job per write-set bookie on [`qw_ack_pool`]; each runs `op`, sends the
+///    result, and the last finisher releases the gate slot.
+/// 3. Collect replies until `Qa` acks or a hard error (`Conflict` / `Unauthorized`).
+/// 4. On Qa success or hard error, **return immediately** — do not join slow Qw tails.
+/// 5. Soft errors / `Fenced` keep collecting; if every reply arrives without Qa, map to
+///    `Fenced` / `NotEnoughBookies`. Recovery still uses [`parallel_race_join`].
 fn race_write_acks(
     bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     targets: &[BookieId],
     ledger_id: LedgerId,
     qa: usize,
-    op: impl Fn(&dyn Bookie) -> Result<()> + Sync,
+    op: impl Fn(&dyn Bookie) -> Result<()> + Send + Sync + 'static,
 ) -> Result<usize> {
-    struct Acc {
-        acks: usize,
-        saw_fence: bool,
-        hard_err: Option<Error>,
+    let present: Vec<(BookieId, Arc<dyn Bookie>)> = targets
+        .iter()
+        .filter_map(|id| bookies.get(id).map(|b| (id.clone(), Arc::clone(b))))
+        .collect();
+    let launched = present.len();
+    if launched == 0 {
+        return Err(Error::NotEnoughBookies);
     }
-    let refs = bookie_refs(bookies);
-    let Acc {
-        acks,
-        saw_fence,
-        hard_err,
-    } = parallel_race_join(
-        &refs,
-        targets,
-        op,
-        |_id, res, acc: &mut Acc| match res {
+
+    let gate = qw_tail_gate();
+    gate.acquire();
+    let outstanding = Arc::new(AtomicUsize::new(launched));
+    let release_gate = Arc::new({
+        let outstanding = Arc::clone(&outstanding);
+        move || {
+            if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+                qw_tail_gate().release();
+            }
+        }
+    });
+
+    let (tx, rx) = mpsc::channel();
+    let op = Arc::new(op);
+    let pool = qw_ack_pool();
+    for (i, (id, bookie)) in present.into_iter().enumerate() {
+        let tx = tx.clone();
+        let op = Arc::clone(&op);
+        let release_gate = Arc::clone(&release_gate);
+        if pool
+            .send(Box::new(move || {
+                let res = op(bookie.as_ref());
+                let _ = tx.send((id, res));
+                release_gate();
+            }))
+            .is_err()
+        {
+            // Never-scheduled workers will not release; account for them here.
+            for _ in i..launched {
+                if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    qw_tail_gate().release();
+                }
+            }
+            return Err(Error::Internal("qw ack pool closed".into()));
+        }
+    }
+    drop(tx);
+
+    let mut acks = 0usize;
+    let mut saw_fence = false;
+    let mut heard = 0usize;
+    while heard < launched {
+        let Ok((_id, res)) = rx.recv() else {
+            break;
+        };
+        heard += 1;
+        match res {
             Ok(()) => {
-                acc.acks += 1;
-                if acc.acks >= qa {
-                    RaceDecision::Done
-                } else {
-                    RaceDecision::Continue
+                acks += 1;
+                if acks >= qa {
+                    return Ok(acks);
                 }
             }
             Err(Error::Fenced(_)) => {
-                acc.saw_fence = true;
-                RaceDecision::Continue
+                saw_fence = true;
             }
             Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => {
-                acc.hard_err = Some(e);
-                RaceDecision::Done
+                return Err(e);
             }
-            Err(_) => RaceDecision::Continue,
-        },
-        Acc {
-            acks: 0,
-            saw_fence: false,
-            hard_err: None,
-        },
-    );
-    if let Some(err) = hard_err {
-        return Err(err);
+            Err(_) => {}
+        }
     }
     if acks >= qa {
         Ok(acks)
@@ -234,8 +360,9 @@ pub fn create_ledger_on_ensemble(
 
 /// Append one entry to its write quorum. `Ok` is the number of journal acks (`>= Qa`).
 ///
-/// Fans out AddEntry on scoped threads, succeeds once `Qa` acks (or a hard error),
-/// and joins the remaining Qw RPCs before return so the pipe pool applies backpressure.
+/// Fans out AddEntry, returns as soon as `Qa` journal acks arrive (or a hard error).
+/// Remaining Qw RPCs keep running; [`QwTailGate`] limits how many such fanouts can be
+/// in flight so early return does not flood bookies.
 pub fn append_entry(
     bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     meta: &LedgerMeta,
@@ -932,10 +1059,22 @@ mod tests {
         .unwrap();
         append_entry(&bookies, &meta, 0, -1, b"e0").unwrap();
         append_entry(&bookies, &meta, 1, 0, b"e1").unwrap();
-        assert_eq!(cluster.bookies[0].list_entries(1).unwrap(), vec![0]);
-        assert_eq!(cluster.bookies[1].list_entries(1).unwrap(), vec![0, 1]);
-        assert_eq!(cluster.bookies[3].list_entries(1).unwrap(), vec![1]);
-        assert!(cluster.bookies[4].list_entries(1).unwrap().is_empty());
+        // Qa returns before Qw tails finish; wait for striping placement to settle.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let b0 = cluster.bookies[0].list_entries(1).unwrap();
+            let b1 = cluster.bookies[1].list_entries(1).unwrap();
+            let b3 = cluster.bookies[3].list_entries(1).unwrap();
+            let b4 = cluster.bookies[4].list_entries(1).unwrap();
+            if b0 == vec![0] && b1 == vec![0, 1] && b3 == vec![1] && b4.is_empty() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "striping Qw tails did not settle: b0={b0:?} b1={b1:?} b3={b3:?} b4={b4:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert_eq!(recover_ledger(&metas, &bookies, 1).unwrap(), 1);
     }
 
@@ -960,6 +1099,119 @@ mod tests {
         ));
         assert_eq!(metas.get(1).unwrap().state, MetaState::InRecovery);
         assert_eq!(recover_ledger(&metas, &bookies, 1).unwrap(), -1);
+    }
+
+    /// Qw=3 Qa=2: [`append_entry`] must return once two fast bookies ack, without
+    /// waiting for a slow third replica (Qa early return).
+    #[test]
+    fn append_entry_returns_at_qa_before_slow_qw_tail() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct GateBookie {
+            inner: MemoryBookie,
+            delay_ms: AtomicUsize,
+        }
+
+        impl Bookie for GateBookie {
+            fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.create_ledger(ledger_id, master_key)
+            }
+            fn add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                let d = self.delay_ms.load(Ordering::Relaxed);
+                if d > 0 {
+                    std::thread::sleep(Duration::from_millis(d as u64));
+                }
+                self.inner
+                    .add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn recovery_add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                self.inner
+                    .recovery_add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+                self.inner.read_entry(ledger_id, entry_id)
+            }
+            fn read_entries(
+                &self,
+                ledger_id: LedgerId,
+                from_entry_id: EntryId,
+                max: usize,
+            ) -> Result<Vec<Entry>> {
+                self.inner.read_entries(ledger_id, from_entry_id, max)
+            }
+            fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+                self.inner.list_entries(ledger_id)
+            }
+            fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.fence_ledger(ledger_id, master_key)
+            }
+            fn set_explicit_lac(
+                &self,
+                ledger_id: LedgerId,
+                lac: i64,
+                master_key: &[u8],
+            ) -> Result<()> {
+                self.inner.set_explicit_lac(ledger_id, lac, master_key)
+            }
+            fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.read_last_confirmed(ledger_id)
+            }
+            fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.last_entry_id(ledger_id)
+            }
+            fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
+                self.inner.is_fenced(ledger_id)
+            }
+            fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+                self.inner.delete_ledger(ledger_id)
+            }
+        }
+
+        let slow = Arc::new(GateBookie {
+            inner: MemoryBookie::new(),
+            delay_ms: AtomicUsize::new(200),
+        });
+        let ids = vec!["b0".into(), "b1".into(), "b2".into()];
+        let bookies: HashMap<BookieId, Arc<dyn Bookie>> = HashMap::from([
+            ("b0".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b1".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b2".into(), slow as Arc<dyn Bookie>),
+        ]);
+        let metas = MemoryMetaStore::new();
+        let meta = create_open_ledger(
+            &metas,
+            &bookies,
+            1,
+            quorum(3, 3, 2),
+            ids,
+            KEY,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        append_entry(&bookies, &meta, 0, -1, b"x").unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(80),
+            "append_entry waited for slow Qw tail: {:?}",
+            t0.elapsed()
+        );
+        // Let the slow tail finish so the process does not leak work into other tests.
+        std::thread::sleep(Duration::from_millis(250));
     }
 
     /// BK #2614: coverage can leave a bookie unfenced; recover must fence it before read.

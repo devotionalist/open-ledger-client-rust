@@ -376,7 +376,7 @@ mod tests {
         assert_eq!(w.lac(), 2);
     }
 
-    /// Slow bookie in Qw=3 Qa=2: [`PipelineWriter::submit`] must return before the slow ack.
+    /// Slow bookie in Qw=3 Qa=2: submit is non-blocking; confirm returns at Qa (not Qw tail).
     #[test]
     fn submit_returns_before_slow_bookie_acks() {
         #[derive(Default)]
@@ -480,6 +480,14 @@ mod tests {
             "submit must not wait for the slow bookie: {:?}",
             t0.elapsed()
         );
+        let t1 = Instant::now();
         w.confirm(id).unwrap();
+        assert!(
+            t1.elapsed() < Duration::from_millis(80),
+            "confirm must return at Qa, not wait for slow Qw tail: {:?}",
+            t1.elapsed()
+        );
+        // Drain slow AddEntry so later tests are not racing leaked work.
+        std::thread::sleep(Duration::from_millis(250));
     }
 }
