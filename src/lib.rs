@@ -14,6 +14,7 @@ mod error;
 mod grpc_bookie;
 mod memory;
 mod meta;
+mod registry;
 mod types;
 mod writer;
 
@@ -31,8 +32,16 @@ pub use error::{Error, ErrorKind, Result};
 pub use grpc_bookie::{dial_bookie, dial_bookie_with_options, DialOptions, GrpcBookie};
 pub use memory::MemoryBookie;
 pub use meta::{LedgerMeta, LedgerMetaStore, MemoryMetaStore};
+pub use registry::{
+    parse_bookie_info_json, BookieInfo as RegistryBookieInfo, BookieRegistry, MemoryBookieRegistry,
+};
 pub use types::{BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, MetaState, Quorum};
 pub use writer::{schedule_pipe_job, PipelineWriter};
+
+/// Bookie registry wire types and key constants.
+pub mod bookie_registry {
+    pub use crate::registry::{fields, keys, state, BookieInfo, BookieRegistry, MemoryBookieRegistry};
+}
 
 /// Generated Bookie protobuf / gRPC types.
 pub mod pb {
