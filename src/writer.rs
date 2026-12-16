@@ -17,27 +17,20 @@ use crate::error::{Error, Result};
 use crate::meta::{LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, EntryId, LedgerId, MetaState, Quorum};
 
-/// Borrowed view of an owned bookie map for sync quorum helpers.
-pub fn bookie_refs(map: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId, &dyn Bookie> {
-    map.iter()
-        .map(|(id, bookie)| (id.clone(), bookie.as_ref() as &dyn Bookie))
-        .collect()
-}
-
 type PipeJob = Box<dyn FnOnce() + Send + 'static>;
 
 /// Process-wide worker pool for [`PipelineWriter::submit`].
 ///
 /// Sized for remote gRPC waits (many in-flight adds block on bookie RTT): roughly
-/// `max(64, 4×CPU)`, not one OS thread per entry.
+/// `max(128, 4×CPU)`. Too large floods bookie journals; too small caps QPS.
 fn pipe_pool() -> &'static Sender<PipeJob> {
     static POOL: OnceLock<Sender<PipeJob>> = OnceLock::new();
     POOL.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<PipeJob>();
         let rx = Arc::new(Mutex::new(rx));
         let n = std::thread::available_parallelism()
-            .map(|p| p.get().saturating_mul(4).max(64))
-            .unwrap_or(64);
+            .map(|p| p.get().saturating_mul(4).max(128))
+            .unwrap_or(128);
         for i in 0..n {
             let rx = Arc::clone(&rx);
             std::thread::Builder::new()
@@ -133,8 +126,7 @@ impl<'a> PipelineWriter<'a> {
         ensemble: Ensemble,
         master_key: &[u8],
     ) -> Result<Self> {
-        let refs = bookie_refs(&bookies);
-        let meta = create_open_ledger(metas, &refs, ledger_id, quorum, ensemble, master_key)?;
+        let meta = create_open_ledger(metas, &bookies, ledger_id, quorum, ensemble, master_key)?;
         Ok(Self {
             metas,
             bookies,
@@ -195,8 +187,7 @@ impl<'a> PipelineWriter<'a> {
         let slot_job = Arc::clone(&slot);
         pipe_pool()
             .send(Box::new(move || {
-                let refs = bookie_refs(&bookies);
-                slot_job.set(append_entry(&refs, &meta, entry_id, lac, &payload));
+                slot_job.set(append_entry(&bookies, &meta, entry_id, lac, &payload));
             }))
             .map_err(|_| Error::Internal("pipeline worker pool closed".into()))?;
         self.inflight.insert(entry_id, slot);
@@ -260,9 +251,8 @@ impl<'a> PipelineWriter<'a> {
             .fragments
             .last()
             .ok_or_else(|| Error::InvalidArgument("ledger has no fragments".into()))?;
-        let refs = bookie_refs(&self.bookies);
         create_ledger_on_ensemble(
-            &refs,
+            &self.bookies,
             &newest.ensemble,
             self.meta.ledger_id,
             &meta.master_key,

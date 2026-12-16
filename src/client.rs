@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::mpsc;
+use std::sync::Arc;
 
 use crate::bookie::Bookie;
 use crate::distribution::{fragment_for, write_quorum_covered, write_set};
@@ -13,7 +14,15 @@ use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quor
 
 const CAS_ATTEMPTS: usize = 16;
 
-/// Whether [`parallel_race`] should keep collecting replies or stop early.
+/// Borrowed `&dyn Bookie` view of an owned bookie map (for sync helpers that
+/// still take `&dyn Bookie`).
+pub fn bookie_refs(map: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId, &dyn Bookie> {
+    map.iter()
+        .map(|(id, bookie)| (id.clone(), bookie.as_ref() as &dyn Bookie))
+        .collect()
+}
+
+/// Whether a race helper should keep collecting replies or stop early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RaceDecision {
     Continue,
@@ -44,9 +53,13 @@ fn parallel_on<T: Send>(
     })
 }
 
-/// Race contacts; `decide` runs after each reply. On [`RaceDecision::Done`], stop
-/// waiting for further replies (stragglers still join before return).
-fn parallel_race<T: Send, R>(
+/// Race borrowed bookie handles on scoped threads (recovery / fence / Qw append).
+///
+/// Steps:
+/// 1. Spawn `op(bookie)` per present target inside `thread::scope`.
+/// 2. Recv replies; stop collecting when `decide` returns [`RaceDecision::Done`].
+/// 3. Join all workers before return (stragglers do not outlive the call).
+fn parallel_race_join<T: Send, R>(
     bookies: &HashMap<BookieId, &dyn Bookie>,
     targets: &[BookieId],
     op: impl Fn(&dyn Bookie) -> T + Sync,
@@ -82,9 +95,13 @@ fn parallel_race<T: Send, R>(
     })
 }
 
-/// Conclude as soon as `Qa` acks or a hard error is known.
+/// Conclude success at `Qa` (or a hard error); scoped join keeps Qw backpressure.
+///
+/// Uses [`parallel_race_join`] (not the process race pool) so AddEntry runs on
+/// threads owned by the pipe-pool worker — same shape as the ~1.1k QPS baseline,
+/// without an extra pool hop that inflated produce latency under load.
 fn race_write_acks(
-    bookies: &HashMap<BookieId, &dyn Bookie>,
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     targets: &[BookieId],
     ledger_id: LedgerId,
     qa: usize,
@@ -95,12 +112,13 @@ fn race_write_acks(
         saw_fence: bool,
         hard_err: Option<Error>,
     }
+    let refs = bookie_refs(bookies);
     let Acc {
         acks,
         saw_fence,
         hard_err,
-    } = parallel_race(
-        bookies,
+    } = parallel_race_join(
+        &refs,
         targets,
         op,
         |_id, res, acc: &mut Acc| match res {
@@ -161,7 +179,7 @@ pub fn advance_lac(lac: i64, completed: &BTreeSet<EntryId>) -> i64 {
 /// Create metadata, then `createLedger` on every ensemble member.
 pub fn create_open_ledger(
     metas: &dyn LedgerMetaStore,
-    bookies: &HashMap<BookieId, &dyn Bookie>,
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     ledger_id: LedgerId,
     quorum: Quorum,
     ensemble: Ensemble,
@@ -195,7 +213,7 @@ pub fn create_open_ledger(
 
 /// `createLedger` on each bookie in `ensemble` (in parallel).
 pub fn create_ledger_on_ensemble(
-    bookies: &HashMap<BookieId, &dyn Bookie>,
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     ensemble: &[BookieId],
     ledger_id: LedgerId,
     master_key: &[u8],
@@ -205,7 +223,8 @@ pub fn create_ledger_on_ensemble(
             return Err(Error::NotEnoughBookies);
         }
     }
-    for (_, res) in parallel_on(bookies, ensemble, |bookie| {
+    let refs = bookie_refs(bookies);
+    for (_, res) in parallel_on(&refs, ensemble, |bookie| {
         bookie.create_ledger(ledger_id, master_key)
     }) {
         res?;
@@ -215,9 +234,10 @@ pub fn create_ledger_on_ensemble(
 
 /// Append one entry to its write quorum. `Ok` is the number of journal acks (`>= Qa`).
 ///
-/// Contacts write-set bookies in parallel and concludes once `Qa` acks (or a hard error).
+/// Fans out AddEntry on scoped threads, succeeds once `Qa` acks (or a hard error),
+/// and joins the remaining Qw RPCs before return so the pipe pool applies backpressure.
 pub fn append_entry(
-    bookies: &HashMap<BookieId, &dyn Bookie>,
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     meta: &LedgerMeta,
     entry_id: EntryId,
     lac: i64,
@@ -233,12 +253,15 @@ pub fn append_entry(
         meta.quorum.qw,
         entry_id,
     )?;
+    let ledger_id = meta.ledger_id;
+    let master_key = meta.master_key.clone();
+    let payload = payload.to_vec();
     race_write_acks(
         bookies,
         &targets,
-        meta.ledger_id,
+        ledger_id,
         meta.quorum.qa as usize,
-        |bookie| bookie.add_entry(meta.ledger_id, entry_id, lac, payload, &meta.master_key),
+        move |bookie| bookie.add_entry(ledger_id, entry_id, lac, &payload, &master_key),
     )
 }
 
@@ -344,11 +367,12 @@ pub fn close_ledger(
 /// repair with recovery adds, CAS CLOSED.
 pub fn recover_ledger(
     metas: &dyn LedgerMetaStore,
-    bookies: &HashMap<BookieId, &dyn Bookie>,
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     ledger_id: LedgerId,
 ) -> Result<i64> {
+    let refs = bookie_refs(bookies);
     for _ in 0..CAS_ATTEMPTS {
-        match recover_once(metas, bookies, ledger_id)? {
+        match recover_once(metas, &refs, ledger_id)? {
             RecoverStep::Done(last) => return Ok(last),
             RecoverStep::Retry => continue,
         }
@@ -361,7 +385,7 @@ pub fn recover_ledger(
 /// Single-writer handle. Appends wait for Qa before the next entry id is issued.
 pub struct LedgerWriter<'a> {
     metas: &'a dyn LedgerMetaStore,
-    bookies: &'a HashMap<BookieId, &'a dyn Bookie>,
+    bookies: &'a HashMap<BookieId, Arc<dyn Bookie>>,
     meta: LedgerMeta,
     next: u64,
     lac: i64,
@@ -371,7 +395,7 @@ impl<'a> LedgerWriter<'a> {
     /// Create an open ledger and a writer positioned at entry 0.
     pub fn create(
         metas: &'a dyn LedgerMetaStore,
-        bookies: &'a HashMap<BookieId, &'a dyn Bookie>,
+        bookies: &'a HashMap<BookieId, Arc<dyn Bookie>>,
         ledger_id: LedgerId,
         quorum: Quorum,
         ensemble: Ensemble,
@@ -415,7 +439,8 @@ impl<'a> LedgerWriter<'a> {
 
     /// Read one entry through the current ensemble.
     pub fn read(&self, entry_id: EntryId) -> Result<Entry> {
-        read_entry(self.bookies, &self.meta, entry_id)
+        let refs = bookie_refs(self.bookies);
+        read_entry(&refs, &self.meta, entry_id)
     }
 
     /// Switch ensemble at `first_entry_id` and create the ledger on the new bookies.
@@ -521,11 +546,12 @@ fn fence_to_coverage(bookies: &HashMap<BookieId, &dyn Bookie>, meta: &LedgerMeta
         hard_err: Option<Error>,
         covered: bool,
     }
+    // Scoped race: stop collecting once write-quorum coverage is met, then join.
     let Acc {
         hard_err,
         covered,
         ..
-    } = parallel_race(
+    } = parallel_race_join(
         bookies,
         &targets,
         |bookie| bookie.fence_ledger(meta.ledger_id, &meta.master_key),
@@ -702,11 +728,20 @@ fn repair(
         meta.quorum.qw,
         entry.entry_id,
     )?;
-    race_write_acks(
+    // Recovery path: join scoped workers (correctness over race-pool early return).
+    let qa = meta.quorum.qa as usize;
+    struct Acc {
+        acks: usize,
+        saw_fence: bool,
+        hard_err: Option<Error>,
+    }
+    let Acc {
+        acks,
+        saw_fence,
+        hard_err,
+    } = parallel_race_join(
         bookies,
         &targets,
-        meta.ledger_id,
-        meta.quorum.qa as usize,
         |bookie| {
             bookie.recovery_add_entry(
                 meta.ledger_id,
@@ -716,8 +751,41 @@ fn repair(
                 &meta.master_key,
             )
         },
-    )
-    .map(|_| ())
+        |_id, res, acc: &mut Acc| match res {
+            Ok(()) => {
+                acc.acks += 1;
+                if acc.acks >= qa {
+                    RaceDecision::Done
+                } else {
+                    RaceDecision::Continue
+                }
+            }
+            Err(Error::Fenced(_)) => {
+                acc.saw_fence = true;
+                RaceDecision::Continue
+            }
+            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => {
+                acc.hard_err = Some(e);
+                RaceDecision::Done
+            }
+            Err(_) => RaceDecision::Continue,
+        },
+        Acc {
+            acks: 0,
+            saw_fence: false,
+            hard_err: None,
+        },
+    );
+    if let Some(err) = hard_err {
+        return Err(err);
+    }
+    if acks >= qa {
+        Ok(())
+    } else if saw_fence {
+        Err(Error::Fenced(meta.ledger_id))
+    } else {
+        Err(Error::NotEnoughBookies)
+    }
 }
 
 #[cfg(test)]
@@ -729,23 +797,27 @@ mod tests {
     const KEY: &[u8] = b"k";
 
     struct Cluster {
-        bookies: Vec<MemoryBookie>,
+        bookies: Vec<Arc<MemoryBookie>>,
         ids: Vec<BookieId>,
     }
 
     impl Cluster {
         fn new(n: usize) -> Self {
             Self {
-                bookies: (0..n).map(|_| MemoryBookie::new()).collect(),
+                bookies: (0..n).map(|_| Arc::new(MemoryBookie::new())).collect(),
                 ids: (0..n).map(|i| format!("b{i}")).collect(),
             }
         }
 
-        fn map(&self) -> HashMap<BookieId, &dyn Bookie> {
+        fn map_arc(&self) -> HashMap<BookieId, Arc<dyn Bookie>> {
             self.ids
                 .iter()
                 .cloned()
-                .zip(self.bookies.iter().map(|bookie| bookie as &dyn Bookie))
+                .zip(
+                    self.bookies
+                        .iter()
+                        .map(|bookie| Arc::clone(bookie) as Arc<dyn Bookie>),
+                )
                 .collect()
         }
     }
@@ -763,7 +835,7 @@ mod tests {
     #[test]
     fn writer_appends_and_closes() {
         let cluster = Cluster::new(3);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let mut writer = LedgerWriter::create(
             &metas,
@@ -785,7 +857,7 @@ mod tests {
     #[test]
     fn dirty_tail_on_one_bookie_is_repaired() {
         let cluster = Cluster::new(3);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let meta = create_open_ledger(
             &metas,
@@ -810,7 +882,7 @@ mod tests {
     #[test]
     fn hole_stops_the_scan() {
         let cluster = Cluster::new(1);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let meta =
             create_open_ledger(&metas, &bookies, 1, Quorum::ONE, cluster.ids.clone(), KEY).unwrap();
@@ -822,7 +894,7 @@ mod tests {
     #[test]
     fn fenced_quorum_blocks_old_writer() {
         let cluster = Cluster::new(3);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let meta = create_open_ledger(
             &metas,
@@ -847,7 +919,7 @@ mod tests {
     #[test]
     fn striping_places_entries_on_rotating_quorums() {
         let cluster = Cluster::new(5);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let meta = create_open_ledger(
             &metas,
@@ -870,7 +942,7 @@ mod tests {
     #[test]
     fn missing_bookies_leave_recovery_open() {
         let cluster = Cluster::new(3);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         create_open_ledger(
             &metas,
@@ -894,7 +966,7 @@ mod tests {
     #[test]
     fn recovery_reads_fence_uncovered_bookies() {
         let cluster = Cluster::new(3);
-        let bookies = cluster.map();
+        let bookies = cluster.map_arc();
         let metas = MemoryMetaStore::new();
         let meta = create_open_ledger(
             &metas,

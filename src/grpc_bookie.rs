@@ -2,13 +2,16 @@
 //!
 //! One [`GrpcBookie`] owns one HTTP/2 [`Channel`]. Pipeline / traffic many in-flight
 //! RPCs multiplex on that connection — dial once per bookie address and reuse.
+//!
+//! All [`GrpcBookie`] instances share one process-wide Tokio multi-thread runtime so
+//! dialing three bookies does not create three full thread pools inside the broker.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use prost::Message;
 use prost_types::Any;
-use tokio::runtime::Runtime;
+use tokio::runtime::{Handle, Runtime};
 use tonic::transport::Channel;
 use tonic::{Code, Request, Status};
 
@@ -52,8 +55,34 @@ pub struct DialOptions {
     pub rpc_timeout: Option<Duration>,
 }
 
+/// Process-wide Tokio runtime for every [`GrpcBookie`].
+///
+/// Steps:
+/// 1. Build a multi-thread runtime once (`ol-grpc-bookie` workers).
+/// 2. Size workers for many concurrent `Handle::block_on` callers from the pipe
+///    pool: `max(64, 4×CPU)` (a tiny runtime serializes gRPC under pipeline load).
+/// 3. Callers take [`Runtime::handle`] clones; the `Runtime` stays in the
+///    `OnceLock` for the process lifetime.
+///
+/// Dial / RPC use [`Handle::block_on`] from OS threads (pipe pool). Do not dial
+/// on an already-entered Tokio worker (nested runtime panic).
+fn shared_rt() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().saturating_mul(4).max(64))
+            .unwrap_or(64);
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(workers)
+            .thread_name("ol-grpc-bookie")
+            .enable_all()
+            .build()
+            .expect("grpc bookie shared runtime")
+    })
+}
+
 struct GrpcBookieInner {
-    rt: Runtime,
+    handle: Handle,
     addr: String,
     channel: Mutex<Channel>,
     timeout: Duration,
@@ -71,15 +100,23 @@ impl GrpcBookie {
         Self::dial_with_options(addr, DialOptions::default())
     }
 
-    /// Dial with overrides.
+    /// Dial with overrides against the process-wide shared runtime.
+    ///
+    /// Steps:
+    /// 1. Normalize address; resolve RPC timeout.
+    /// 2. `Handle::block_on(connect_channel)` on the shared runtime.
+    /// 3. Store the multiplexed HTTP/2 channel behind `Mutex`.
+    ///
+    /// Must not run on an already-entered Tokio worker — callers dial from a
+    /// dedicated OS thread or non-async context.
     pub fn dial_with_options(addr: impl Into<String>, opts: DialOptions) -> Result<Self> {
         let addr = normalize_addr(addr.into());
         let timeout = opts.rpc_timeout.unwrap_or(DEFAULT_RPC_TIMEOUT);
-        let rt = Runtime::new().map_err(|e| Error::Internal(format!("tokio runtime: {e}")))?;
-        let channel = rt.block_on(connect_channel(&addr, timeout))?;
+        let handle = shared_rt().handle().clone();
+        let channel = handle.block_on(connect_channel(&addr, timeout))?;
         Ok(Self {
             inner: Arc::new(GrpcBookieInner {
-                rt,
+                handle,
                 addr,
                 channel: Mutex::new(channel),
                 timeout,
@@ -109,7 +146,7 @@ impl GrpcBookie {
         }
         let ch = self
             .inner
-            .rt
+            .handle
             .block_on(connect_channel(&self.inner.addr, self.inner.timeout))?;
         *self.inner.channel.lock().expect("grpc bookie channel") = ch.clone();
         op(&mut BookieClient::new(ch)).map_err(map_status)
@@ -118,7 +155,7 @@ impl GrpcBookie {
     fn spawn_done(&self, done: Done, work: impl FnOnce() -> Result<()> + Send + 'static) {
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             done(work());
         });
     }
@@ -138,7 +175,7 @@ impl Bookie for GrpcBookie {
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         self.call(|c| {
-            self.inner.rt.block_on(c.create_ledger(Request::new(CreateLedgerRequest {
+            self.inner.handle.block_on(c.create_ledger(Request::new(CreateLedgerRequest {
                 ledger_id,
                 master_key: master_key.clone(),
             })))
@@ -157,7 +194,7 @@ impl Bookie for GrpcBookie {
         let payload = payload.to_vec();
         let master_key = master_key.to_vec();
         self.call(|c| {
-            self.inner.rt.block_on(c.add_entry(Request::new(AddEntryRequest {
+            self.inner.handle.block_on(c.add_entry(Request::new(AddEntryRequest {
                 ledger_id,
                 entry_id,
                 lac,
@@ -180,7 +217,7 @@ impl Bookie for GrpcBookie {
         let master_key = master_key.to_vec();
         self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.recovery_add_entry(Request::new(RecoveryAddEntryRequest {
                     ledger_id,
                     entry_id,
@@ -194,7 +231,7 @@ impl Bookie for GrpcBookie {
 
     fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
         let resp = self.call(|c| {
-            self.inner.rt.block_on(c.read_entry(Request::new(ReadEntryRequest {
+            self.inner.handle.block_on(c.read_entry(Request::new(ReadEntryRequest {
                 ledger_id,
                 entry_id,
             })))
@@ -215,7 +252,7 @@ impl Bookie for GrpcBookie {
         let max = u32::try_from(max).unwrap_or(u32::MAX);
         let resp = self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.read_entries(Request::new(ReadEntriesRequest {
                     ledger_id,
                     from_entry_id,
@@ -233,7 +270,7 @@ impl Bookie for GrpcBookie {
     fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
         let resp = self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.list_entries(Request::new(ListEntriesRequest { ledger_id })))
         })?;
         Ok(resp.into_inner().entry_ids)
@@ -242,7 +279,7 @@ impl Bookie for GrpcBookie {
     fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         self.call(|c| {
-            self.inner.rt.block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
+            self.inner.handle.block_on(c.fence_ledger(Request::new(FenceLedgerRequest {
                 ledger_id,
                 master_key: master_key.clone(),
             })))
@@ -254,7 +291,7 @@ impl Bookie for GrpcBookie {
         let master_key = master_key.to_vec();
         self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.set_explicit_lac(Request::new(SetExplicitLacRequest {
                     ledger_id,
                     lac,
@@ -267,7 +304,7 @@ impl Bookie for GrpcBookie {
     fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
         let resp = self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.read_last_confirmed(Request::new(ReadLastConfirmedRequest {
                     ledger_id,
                 })))
@@ -278,7 +315,7 @@ impl Bookie for GrpcBookie {
     fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
         let resp = self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.last_entry_id(Request::new(LastEntryIdRequest { ledger_id })))
         })?;
         Ok(resp.into_inner().entry_id)
@@ -287,7 +324,7 @@ impl Bookie for GrpcBookie {
     fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
         let resp = self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.is_fenced(Request::new(IsFencedRequest { ledger_id })))
         })?;
         Ok(resp.into_inner().fenced)
@@ -296,7 +333,7 @@ impl Bookie for GrpcBookie {
     fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
         self.call(|c| {
             self.inner
-                .rt
+                .handle
                 .block_on(c.delete_ledger(Request::new(DeleteLedgerRequest { ledger_id })))
         })
         .map(|_| ())
@@ -348,7 +385,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.read_entry(ledger_id, entry_id) {
                 Ok(e) => done(e, Ok(())),
                 Err(err) => done(Entry::new(0, 0, -1, Vec::new()), Err(err)),
@@ -366,7 +403,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.read_entries(ledger_id, from_entry_id, max) {
                 Ok(e) => done(e, Ok(())),
                 Err(err) => done(Vec::new(), Err(err)),
@@ -378,7 +415,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.list_entries(ledger_id) {
                 Ok(ids) => done(ids, Ok(())),
                 Err(err) => done(Vec::new(), Err(err)),
@@ -404,7 +441,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.read_last_confirmed(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(0, Err(err)),
@@ -416,7 +453,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.last_entry_id(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(0, Err(err)),
@@ -428,7 +465,7 @@ impl BookieAsync for GrpcBookie {
         let this = self.clone();
         let inner = Arc::clone(&self.inner);
         std::thread::spawn(move || {
-            let _enter = inner.rt.enter();
+            let _enter = inner.handle.enter();
             match this.is_fenced(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(false, Err(err)),
