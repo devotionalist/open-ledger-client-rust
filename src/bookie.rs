@@ -1,5 +1,6 @@
 //! Single-bookie calls. [`crate::GrpcBookie`] talks to openledgerd; [`crate::MemoryBookie`] is in-process.
 
+use std::any::Any;
 use std::sync::Arc;
 
 use crate::error::Result;
@@ -9,9 +10,12 @@ use crate::types::{Entry, EntryId, LedgerId};
 ///
 /// `add_entry` / `recovery_add_entry` succeed only after that replica's journal is durable.
 /// Entry ids on one bookie may have gaps. The same payload is idempotent; a different payload conflicts.
-/// Prefer [`crate::BookieAsync`] / [`crate::GrpcBookie`] Async* on hot paths; use this blocking surface
-/// at process edges and in-process tests.
+/// Prefer [`crate::GrpcBookie::add_entry_await`] / [`crate::append_entry_async`] on hot paths; use this
+/// blocking surface at process edges and in-process tests.
 pub trait Bookie: Send + Sync {
+    /// Downcast to a concrete bookie (e.g. [`crate::GrpcBookie`] for await RPCs).
+    fn as_any(&self) -> &dyn Any;
+
     /// Create ledger storage. The same master key is idempotent and does not clear fence.
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()>;
 
@@ -69,6 +73,10 @@ pub trait Bookie: Send + Sync {
 }
 
 impl<B: Bookie + ?Sized> Bookie for Arc<B> {
+    fn as_any(&self) -> &dyn Any {
+        (**self).as_any()
+    }
+
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         (**self).create_ledger(ledger_id, master_key)
     }

@@ -25,8 +25,9 @@ pub use bookie_async::{
     SyncBookie,
 };
 pub use client::{
-    advance_lac, append_entry, bookie_refs, change_ensemble, close_ledger,
-    create_ledger_on_ensemble, create_open_ledger, read_entry, recover_ledger, LedgerWriter,
+    advance_lac, append_entry, append_entry_async, bookie_refs, change_ensemble, close_ledger,
+    create_ledger_on_ensemble, create_open_ledger, default_qw_tail, read_entry, recover_ledger,
+    ENV_QW_TAIL, LedgerWriter,
 };
 pub use distribution::{fragment_for, write_quorum_covered, write_set};
 pub use error::{Error, ErrorKind, Result};
@@ -38,8 +39,8 @@ pub use registry::{
 };
 pub use types::{BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, MetaState, Quorum};
 pub use blocking_pool::{
-    default_pipe_workers, default_rpc_workers, schedule_pipe_job, schedule_rpc_job, ENV_PIPE_WORKERS,
-    ENV_RPC_WORKERS,
+    cpu_count, default_pipe_workers, default_rpc_workers, max_os_workers, schedule_pipe_job,
+    schedule_rpc_job, ENV_PIPE_WORKERS, ENV_RPC_WORKERS,
 };
 pub use writer::PipelineWriter;
 

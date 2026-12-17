@@ -1,21 +1,18 @@
-//! Fixed OS worker pools for blocking bookie I/O.
+//! Small OS bridge pools for **sync** bookie I/O only.
 //!
-//! Sync gRPC cannot run on the caller's Tokio workers, so hot-path work is
-//! scheduled onto named pools. **Two pools are required**:
+//! Produce concurrency is Tokio tasks + [`crate::append_entry_async`] on the
+//! caller runtime. These pools exist for:
 //!
-//! - [`pipe_pool`] — entry-level orchestration (`append_entry` / [`crate::schedule_pipe_job`])
-//! - [`rpc_pool`] — per-bookie AddEntry RPCs inside [`crate::client`] race helpers
+//! - [`crate::PipelineWriter`] / [`crate::schedule_pipe_job`] (sync tests, traffic bin)
+//! - Sync [`crate::append_entry`] → per-bookie RPC jobs on the rpc bridge
 //!
-//! Nesting a wait on the same pool deadlocks when every worker is blocked in
-//! `append_entry` waiting for child RPC jobs that cannot run.
+//! OS workers stay modest: default and hard cap are **`2×CPU`** (policy: dedicated
+//! OS pools must not exceed twice the host parallelism). Override with
+//! `OPENLEDGER_PIPE_WORKERS` / `OPENLEDGER_RPC_WORKERS` (still capped at `2×CPU`).
+//! Nesting a wait on the **same** pool still deadlocks — pipe and rpc stay separate.
 //!
-//! These workers are **RTT wait slots**, not CPU cores: each pipe job blocks until
-//! Qa, so throughput ≈ `pipe_workers / mean_qa_latency`. Defaults:
-//! `max(128, 4×CPU)` / `max(256, 8×CPU)`. Override with `OPENLEDGER_PIPE_WORKERS`
-//! / `OPENLEDGER_RPC_WORKERS`.
-//!
-//! The queue is [`crossbeam_channel`] (cloned receivers) so workers do not serialize
-//! on a shared `Mutex` around `recv` — that collapse showed up when scaling workers.
+//! The queue is [`crossbeam_channel`] (cloned receivers) so workers do not
+//! serialize on a shared `Mutex` around `recv`.
 
 use std::sync::OnceLock;
 use std::thread;
@@ -24,32 +21,43 @@ use crossbeam_channel::{unbounded, Sender};
 
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
-/// Env: entry-orchestration worker count (default [`default_pipe_workers`]).
+/// Env: sync entry-orchestration worker count (default [`default_pipe_workers`]).
 pub const ENV_PIPE_WORKERS: &str = "OPENLEDGER_PIPE_WORKERS";
-/// Env: per-bookie RPC worker count (default [`default_rpc_workers`]).
+/// Env: sync per-bookie RPC worker count (default [`default_rpc_workers`]).
 pub const ENV_RPC_WORKERS: &str = "OPENLEDGER_RPC_WORKERS";
 
-/// Default pipe workers: concurrent appends blocked on bookie Qa RTT.
+/// Host parallelism (at least 1).
+pub fn cpu_count() -> usize {
+    thread::available_parallelism()
+        .map(|p| p.get())
+        .unwrap_or(1)
+        .max(1)
+}
+
+/// Hard cap for dedicated OS bridge pools: `2×CPU`.
+pub fn max_os_workers() -> usize {
+    cpu_count().saturating_mul(2).max(2)
+}
+
+/// Default sync pipe bridge: `2×CPU` (capped by [`max_os_workers`]).
 pub fn default_pipe_workers() -> usize {
-    thread::available_parallelism()
-        .map(|p| p.get().saturating_mul(4).max(128))
-        .unwrap_or(128)
+    max_os_workers()
 }
 
-/// Default RPC workers: write-set fanout while pipe workers wait on Qa.
+/// Default sync RPC bridge: `2×CPU` (capped by [`max_os_workers`]).
 pub fn default_rpc_workers() -> usize {
-    thread::available_parallelism()
-        .map(|p| p.get().saturating_mul(8).max(256))
-        .unwrap_or(256)
+    max_os_workers()
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    std::env::var(name)
+fn env_workers(name: &str, default: usize) -> usize {
+    let cap = max_os_workers();
+    let n = std::env::var(name)
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default)
-        .max(1)
+        .max(1);
+    n.min(cap)
 }
 
 fn spawn_pool(name_prefix: &str, workers: usize) -> Sender<Job> {
@@ -70,25 +78,25 @@ fn spawn_pool(name_prefix: &str, workers: usize) -> Sender<Job> {
     tx
 }
 
-/// Process-wide pool for entry orchestration (pipe submit / `schedule_pipe_job`).
+/// Process-wide pool for sync entry orchestration (`schedule_pipe_job`).
 pub fn pipe_pool() -> &'static Sender<Job> {
     static POOL: OnceLock<Sender<Job>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let n = env_usize(ENV_PIPE_WORKERS, default_pipe_workers());
+        let n = env_workers(ENV_PIPE_WORKERS, default_pipe_workers());
         spawn_pool("ol-pipe", n)
     })
 }
 
-/// Process-wide pool for per-bookie AddEntry (and similar) RPCs.
+/// Process-wide pool for sync per-bookie AddEntry (and similar) RPCs.
 pub fn rpc_pool() -> &'static Sender<Job> {
     static POOL: OnceLock<Sender<Job>> = OnceLock::new();
     POOL.get_or_init(|| {
-        let n = env_usize(ENV_RPC_WORKERS, default_rpc_workers());
+        let n = env_workers(ENV_RPC_WORKERS, default_rpc_workers());
         spawn_pool("ol-rpc", n)
     })
 }
 
-/// Run `job` on the shared pipe pool.
+/// Run `job` on the shared sync pipe bridge.
 ///
 /// Steps:
 /// 1. Box `job` and send it on the process-wide pipe pool channel.
@@ -99,7 +107,7 @@ pub fn schedule_pipe_job(job: impl FnOnce() + Send + 'static) -> bool {
     pipe_pool().send(Box::new(job)).is_ok()
 }
 
-/// Run `job` on the shared RPC pool.
+/// Run `job` on the shared sync RPC bridge.
 ///
 /// Returns `false` if the pool channel is closed.
 pub fn schedule_rpc_job(job: impl FnOnce() + Send + 'static) -> bool {

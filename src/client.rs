@@ -3,69 +3,47 @@
 //! These run in the broker. One bookie cannot seal the ledger tail.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
+use std::thread;
 
-use crate::blocking_pool::{self, default_pipe_workers};
+use tokio::sync::Semaphore;
+
+use crate::blocking_pool;
 use crate::bookie::Bookie;
 use crate::distribution::{fragment_for, write_quorum_covered, write_set};
 use crate::error::{Error, Result};
+use crate::grpc_bookie::GrpcBookie;
 use crate::meta::{validate_ensemble, LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, Entry, EntryId, LedgerId, MetaState, Quorum};
 
 const CAS_ATTEMPTS: usize = 16;
 
 /// Env override for max concurrent Qw fanouts still draining after Qa return.
-const ENV_QW_TAIL: &str = "OPENLEDGER_QW_TAIL";
+pub const ENV_QW_TAIL: &str = "OPENLEDGER_QW_TAIL";
+
+/// Default Qw-tail permit count: `max(128, 4×CPU)` (permits, not OS threads).
+pub fn default_qw_tail() -> usize {
+    thread::available_parallelism()
+        .map(|p| p.get().saturating_mul(4).max(128))
+        .unwrap_or(128)
+}
 
 /// Caps in-flight write-set fanouts whose Qw tails may outlive Qa return.
 ///
-/// Acquire before scheduling AddEntry workers; release when the last worker of that
-/// fanout finishes. Default matches pipe workers (`max(128, 4×CPU)`) so early Qa
-/// return cannot flood bookies the way an unbounded race pool did.
-struct QwTailGate {
-    max: usize,
-    inflight: Mutex<usize>,
-    cv: Condvar,
-}
-
-impl QwTailGate {
-    fn new(max: usize) -> Self {
-        Self {
-            max: max.max(1),
-            inflight: Mutex::new(0),
-            cv: Condvar::new(),
-        }
-    }
-
-    /// Block until a fanout slot is free, then take one.
-    fn acquire(&self) {
-        let mut g = self.inflight.lock().expect("qw tail gate");
-        while *g >= self.max {
-            g = self.cv.wait(g).expect("qw tail gate cv");
-        }
-        *g += 1;
-    }
-
-    /// Release one fanout slot and wake a waiter.
-    fn release(&self) {
-        let mut g = self.inflight.lock().expect("qw tail gate");
-        *g = g.saturating_sub(1);
-        self.cv.notify_one();
-    }
-}
-
-fn qw_tail_gate() -> &'static QwTailGate {
-    static GATE: OnceLock<QwTailGate> = OnceLock::new();
-    GATE.get_or_init(|| {
+/// One permit per fanout: acquire before launching AddEntry; drop when the last
+/// replica of that fanout finishes. Async and sync paths share this semaphore.
+fn qw_tail_sem() -> Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    Arc::clone(SEM.get_or_init(|| {
         let max = std::env::var(ENV_QW_TAIL)
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(default_pipe_workers);
-        QwTailGate::new(max)
-    })
+            .unwrap_or_else(default_qw_tail)
+            .max(1);
+        Arc::new(Semaphore::new(max))
+    }))
 }
 
 /// Borrowed `&dyn Bookie` view of an owned bookie map (for sync helpers that
@@ -74,6 +52,34 @@ pub fn bookie_refs(map: &HashMap<BookieId, Arc<dyn Bookie>>) -> HashMap<BookieId
     map.iter()
         .map(|(id, bookie)| (id.clone(), bookie.as_ref() as &dyn Bookie))
         .collect()
+}
+
+/// AddEntry on one bookie: await tonic when [`GrpcBookie`], else `spawn_blocking`.
+///
+/// Steps:
+/// 1. Downcast to [`GrpcBookie`] via [`Bookie::as_any`].
+/// 2. If grpc → [`GrpcBookie::add_entry_await`] on the caller runtime (true async I/O).
+/// 3. Else (e.g. [`crate::MemoryBookie`]) run [`Bookie::add_entry`] on the blocking
+///    pool so a slow sync replica cannot stall the Tokio worker (or current-thread tests).
+async fn add_entry_on_bookie(
+    bookie: Arc<dyn Bookie>,
+    ledger_id: LedgerId,
+    entry_id: EntryId,
+    lac: i64,
+    payload: Vec<u8>,
+    master_key: Vec<u8>,
+) -> Result<()> {
+    if let Some(g) = bookie.as_any().downcast_ref::<GrpcBookie>() {
+        let g = g.clone();
+        g.add_entry_await(ledger_id, entry_id, lac, payload, master_key)
+            .await
+    } else {
+        tokio::task::spawn_blocking(move || {
+            bookie.add_entry(ledger_id, entry_id, lac, &payload, &master_key)
+        })
+        .await
+        .map_err(|e| Error::Internal(format!("add_entry blocking join: {e}")))?
+    }
 }
 
 /// Whether a race helper should keep collecting replies or stop early.
@@ -154,11 +160,13 @@ fn parallel_race_join<T: Send, R>(
 
 /// Conclude success at `Qa` (or a hard error); Qw stragglers drain in the background.
 ///
+/// Sync bridge for tests / [`PipelineWriter`]. Prefer [`race_write_acks_async`] on the
+/// produce hot path.
+///
 /// Steps:
-/// 1. Acquire one [`QwTailGate`] slot (blocks when too many fanouts still have open Qw RPCs).
-/// 2. Schedule one job per write-set bookie on the **RPC** pool (not the pipe pool — nested
-///    wait on one pool deadlocks); each runs `op`, sends the result, and the last finisher
-///    releases the gate slot.
+/// 1. Blocking-acquire one [`qw_tail_sem`] permit (held until the last replica finishes).
+/// 2. Schedule one job per write-set bookie on the small **RPC** bridge pool; each runs
+///    `op` and sends the result (permit [`Arc`] drops with the last worker).
 /// 3. Collect replies until `Qa` acks or a hard error (`Conflict` / `Unauthorized`).
 /// 4. On Qa success or hard error, **return immediately** — do not join slow Qw tails.
 /// 5. Soft errors / `Fenced` keep collecting; if every reply arrives without Qa, map to
@@ -179,45 +187,136 @@ fn race_write_acks(
         return Err(Error::NotEnoughBookies);
     }
 
-    let gate = qw_tail_gate();
-    gate.acquire();
-    let outstanding = Arc::new(AtomicUsize::new(launched));
-    let release_gate = Arc::new({
-        let outstanding = Arc::clone(&outstanding);
-        move || {
-            if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                qw_tail_gate().release();
-            }
-        }
-    });
+    let permit = Arc::new(
+        qw_tail_sem()
+            .blocking_acquire_owned()
+            .expect("qw tail semaphore closed"),
+    );
 
     let (tx, rx) = mpsc::channel();
     let op = Arc::new(op);
     for (i, (id, bookie)) in present.into_iter().enumerate() {
         let tx = tx.clone();
         let op = Arc::clone(&op);
-        let release_gate = Arc::clone(&release_gate);
+        let permit = Arc::clone(&permit);
         if !blocking_pool::schedule_rpc_job(move || {
             let res = op(bookie.as_ref());
             let _ = tx.send((id, res));
-            release_gate();
+            drop(permit);
         }) {
-            // Never-scheduled workers will not release; account for them here.
-            for _ in i..launched {
-                if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    qw_tail_gate().release();
-                }
-            }
-            return Err(Error::Internal("rpc worker pool closed".into()));
+            return Err(Error::Internal(format!(
+                "rpc worker pool closed after scheduling {i}/{launched}"
+            )));
         }
     }
     drop(tx);
+    drop(permit);
 
+    collect_write_acks(rx, launched, qa, ledger_id)
+}
+
+/// Async Qa race: await AddEntry futures on the caller runtime; drain Qw in background tasks.
+///
+/// Steps:
+/// 1. Await one [`qw_tail_sem`] permit (shared with the sync bridge).
+/// 2. `tokio::spawn` one task per write-set bookie running [`add_entry_on_bookie`].
+/// 3. Collect via mpsc until `Qa` or hard error; return without joining Qw tails.
+/// 4. Permit stays alive in task [`Arc`]s until the last replica completes.
+async fn race_write_acks_async(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    targets: &[BookieId],
+    ledger_id: LedgerId,
+    entry_id: EntryId,
+    lac: i64,
+    payload: Vec<u8>,
+    master_key: Vec<u8>,
+    qa: usize,
+) -> Result<usize> {
+    let present: Vec<(BookieId, Arc<dyn Bookie>)> = targets
+        .iter()
+        .filter_map(|id| bookies.get(id).map(|b| (id.clone(), Arc::clone(b))))
+        .collect();
+    let launched = present.len();
+    if launched == 0 {
+        return Err(Error::NotEnoughBookies);
+    }
+
+    let permit = Arc::new(
+        qw_tail_sem()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Internal("qw tail semaphore closed".into()))?,
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    for (id, bookie) in present {
+        let tx = tx.clone();
+        let permit = Arc::clone(&permit);
+        let payload = payload.clone();
+        let master_key = master_key.clone();
+        tokio::spawn(async move {
+            let res =
+                add_entry_on_bookie(bookie, ledger_id, entry_id, lac, payload, master_key).await;
+            let _ = tx.send((id, res));
+            drop(permit);
+        });
+    }
+    drop(tx);
+    drop(permit);
+
+    collect_write_acks_async(&mut rx, launched, qa, ledger_id).await
+}
+
+fn collect_write_acks(
+    rx: mpsc::Receiver<(BookieId, Result<()>)>,
+    launched: usize,
+    qa: usize,
+    ledger_id: LedgerId,
+) -> Result<usize> {
     let mut acks = 0usize;
     let mut saw_fence = false;
     let mut heard = 0usize;
     while heard < launched {
         let Ok((_id, res)) = rx.recv() else {
+            break;
+        };
+        heard += 1;
+        match res {
+            Ok(()) => {
+                acks += 1;
+                if acks >= qa {
+                    return Ok(acks);
+                }
+            }
+            Err(Error::Fenced(_)) => {
+                saw_fence = true;
+            }
+            Err(e @ Error::Conflict { .. }) | Err(e @ Error::Unauthorized(_)) => {
+                return Err(e);
+            }
+            Err(_) => {}
+        }
+    }
+    if acks >= qa {
+        Ok(acks)
+    } else if saw_fence {
+        Err(Error::Fenced(ledger_id))
+    } else {
+        Err(Error::NotEnoughBookies)
+    }
+}
+
+async fn collect_write_acks_async(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<(BookieId, Result<()>)>,
+    launched: usize,
+    qa: usize,
+    ledger_id: LedgerId,
+) -> Result<usize> {
+    let mut acks = 0usize;
+    let mut saw_fence = false;
+    let mut heard = 0usize;
+    while heard < launched {
+        let Some((_id, res)) = rx.recv().await else {
             break;
         };
         heard += 1;
@@ -322,9 +421,8 @@ pub fn create_ledger_on_ensemble(
 
 /// Append one entry to its write quorum. `Ok` is the number of journal acks (`>= Qa`).
 ///
-/// Fans out AddEntry, returns as soon as `Qa` journal acks arrive (or a hard error).
-/// Remaining Qw RPCs keep running; [`QwTailGate`] limits how many such fanouts can be
-/// in flight so early return does not flood bookies.
+/// Sync bridge: fans out AddEntry on the RPC OS pool. Prefer [`append_entry_async`] on
+/// the produce hot path. Remaining Qw RPCs keep running; [`qw_tail_sem`] caps fanouts.
 pub fn append_entry(
     bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     meta: &LedgerMeta,
@@ -352,6 +450,45 @@ pub fn append_entry(
         meta.quorum.qa as usize,
         move |bookie| bookie.add_entry(ledger_id, entry_id, lac, &payload, &master_key),
     )
+}
+
+/// Async append: await AddEntry on the caller Tokio runtime; return at Qa.
+///
+/// Steps:
+/// 1. Require metadata `OPEN`; compute write-set for `entry_id`.
+/// 2. [`race_write_acks_async`]: fan out [`add_entry_on_bookie`], return at Qa.
+/// 3. Qw tails continue as background tasks; [`ENV_QW_TAIL`] caps concurrent fanouts
+///    (semaphore permits, not OS threads).
+///
+/// Returns ack count (`>= Qa`). Same error semantics as [`append_entry`].
+pub async fn append_entry_async(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    meta: &LedgerMeta,
+    entry_id: EntryId,
+    lac: i64,
+    payload: &[u8],
+) -> Result<usize> {
+    if meta.state != MetaState::Open {
+        return Err(Error::InvalidArgument(
+            "append requires ledger metadata OPEN".into(),
+        ));
+    }
+    let targets = write_set(
+        &fragment_for(meta, entry_id)?.ensemble,
+        meta.quorum.qw,
+        entry_id,
+    )?;
+    race_write_acks_async(
+        bookies,
+        &targets,
+        meta.ledger_id,
+        entry_id,
+        lac,
+        payload.to_vec(),
+        meta.master_key.clone(),
+        meta.quorum.qa as usize,
+    )
+    .await
 }
 
 /// Read one entry from its write set. One matching copy is enough.
@@ -1077,6 +1214,9 @@ mod tests {
         }
 
         impl Bookie for GateBookie {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
             fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
                 self.inner.create_ledger(ledger_id, master_key)
             }
@@ -1088,7 +1228,7 @@ mod tests {
                 payload: &[u8],
                 master_key: &[u8],
             ) -> Result<()> {
-                let d = self.delay_ms.load(Ordering::Relaxed);
+                let d = self.delay_ms.load(std::sync::atomic::Ordering::Relaxed);
                 if d > 0 {
                     std::thread::sleep(Duration::from_millis(d as u64));
                 }
@@ -1174,6 +1314,122 @@ mod tests {
         );
         // Let the slow tail finish so the process does not leak work into other tests.
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    /// Same Qa early-return contract for [`append_entry_async`] on a Tokio runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn append_entry_async_returns_at_qa_before_slow_qw_tail() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::{Duration, Instant};
+
+        #[derive(Default)]
+        struct GateBookie {
+            inner: MemoryBookie,
+            delay_ms: AtomicUsize,
+        }
+
+        impl Bookie for GateBookie {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.create_ledger(ledger_id, master_key)
+            }
+            fn add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                let d = self.delay_ms.load(std::sync::atomic::Ordering::Relaxed);
+                if d > 0 {
+                    std::thread::sleep(Duration::from_millis(d as u64));
+                }
+                self.inner
+                    .add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn recovery_add_entry(
+                &self,
+                ledger_id: LedgerId,
+                entry_id: EntryId,
+                lac: i64,
+                payload: &[u8],
+                master_key: &[u8],
+            ) -> Result<()> {
+                self.inner
+                    .recovery_add_entry(ledger_id, entry_id, lac, payload, master_key)
+            }
+            fn read_entry(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+                self.inner.read_entry(ledger_id, entry_id)
+            }
+            fn read_entries(
+                &self,
+                ledger_id: LedgerId,
+                from_entry_id: EntryId,
+                max: usize,
+            ) -> Result<Vec<Entry>> {
+                self.inner.read_entries(ledger_id, from_entry_id, max)
+            }
+            fn list_entries(&self, ledger_id: LedgerId) -> Result<Vec<EntryId>> {
+                self.inner.list_entries(ledger_id)
+            }
+            fn fence_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
+                self.inner.fence_ledger(ledger_id, master_key)
+            }
+            fn set_explicit_lac(
+                &self,
+                ledger_id: LedgerId,
+                lac: i64,
+                master_key: &[u8],
+            ) -> Result<()> {
+                self.inner.set_explicit_lac(ledger_id, lac, master_key)
+            }
+            fn read_last_confirmed(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.read_last_confirmed(ledger_id)
+            }
+            fn last_entry_id(&self, ledger_id: LedgerId) -> Result<i64> {
+                self.inner.last_entry_id(ledger_id)
+            }
+            fn is_fenced(&self, ledger_id: LedgerId) -> Result<bool> {
+                self.inner.is_fenced(ledger_id)
+            }
+            fn delete_ledger(&self, ledger_id: LedgerId) -> Result<()> {
+                self.inner.delete_ledger(ledger_id)
+            }
+        }
+
+        let slow = Arc::new(GateBookie {
+            inner: MemoryBookie::new(),
+            delay_ms: AtomicUsize::new(200),
+        });
+        let ids = vec!["b0".into(), "b1".into(), "b2".into()];
+        let bookies: HashMap<BookieId, Arc<dyn Bookie>> = HashMap::from([
+            ("b0".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b1".into(), Arc::new(MemoryBookie::new()) as Arc<dyn Bookie>),
+            ("b2".into(), slow as Arc<dyn Bookie>),
+        ]);
+        let metas = MemoryMetaStore::new();
+        let meta = create_open_ledger(
+            &metas,
+            &bookies,
+            2,
+            quorum(3, 3, 2),
+            ids,
+            KEY,
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        append_entry_async(&bookies, &meta, 0, -1, b"x")
+            .await
+            .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(80),
+            "append_entry_async waited for slow Qw tail: {:?}",
+            t0.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
     }
 
     /// BK #2614: coverage can leave a bookie unfenced; recover must fence it before read.

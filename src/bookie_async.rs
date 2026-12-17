@@ -3,6 +3,7 @@
 //! Callers schedule work and return immediately; completion arrives on the
 //! callback. Do not perform further synchronous RPCs or sleep inside the callback.
 
+use std::any::Any;
 use std::sync::mpsc;
 
 use crate::bookie::Bookie;
@@ -102,7 +103,11 @@ impl<A: BookieAsync> SyncBookie<A> {
     }
 }
 
-impl<A: BookieAsync> Bookie for SyncBookie<A> {
+impl<A: BookieAsync + 'static> Bookie for SyncBookie<A> {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         self.wait(|done| self.inner.create_ledger_async(ledger_id, master_key, done))
     }

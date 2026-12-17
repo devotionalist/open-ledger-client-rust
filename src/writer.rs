@@ -234,7 +234,7 @@ mod tests {
     use super::*;
     use crate::memory::MemoryBookie;
     use crate::meta::MemoryMetaStore;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use std::time::{Duration, Instant};
 
     const KEY: &[u8] = b"k";
@@ -332,6 +332,9 @@ mod tests {
         }
 
         impl Bookie for GateBookie {
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
             fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
                 self.inner.create_ledger(ledger_id, master_key)
             }
@@ -343,7 +346,7 @@ mod tests {
                 payload: &[u8],
                 master_key: &[u8],
             ) -> Result<()> {
-                let d = self.delay_ms.load(Ordering::Relaxed);
+                let d = self.delay_ms.load(std::sync::atomic::Ordering::Relaxed);
                 if d > 0 {
                     std::thread::sleep(Duration::from_millis(d as u64));
                 }

@@ -3,9 +3,11 @@
 //! One [`GrpcBookie`] owns one HTTP/2 [`Channel`]. Pipeline / traffic many in-flight
 //! RPCs multiplex on that connection — dial once per bookie address and reuse.
 //!
-//! All [`GrpcBookie`] instances share one process-wide Tokio multi-thread runtime so
-//! dialing three bookies does not create three full thread pools inside the broker.
+//! Hot-path RPCs (`add_entry_await` and friends) **await** tonic on the **caller’s**
+//! Tokio runtime (broker). A small process-wide [`shared_rt`] exists only for sync
+//! [`Bookie`] / dial-from-non-Tokio edges — not as the produce concurrency vehicle.
 
+use std::any::Any as StdAny;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -55,25 +57,27 @@ pub struct DialOptions {
     pub rpc_timeout: Option<Duration>,
 }
 
-/// Process-wide Tokio runtime for every [`GrpcBookie`].
+/// Process-wide Tokio runtime for sync [`Bookie`] / dial outside an existing runtime.
 ///
 /// Steps:
 /// 1. Build a multi-thread runtime once (`ol-grpc-bookie` workers).
-/// 2. Size workers for many concurrent `Handle::block_on` callers from the pipe
-///    pool: `max(64, 4×CPU)` (a tiny runtime serializes gRPC under pipeline load).
+/// 2. Size like a normal async runtime (`available_parallelism`), not inflated for
+///    pipe-pool flood — produce concurrency is Tokio tasks on the broker runtime.
 /// 3. Callers take [`Runtime::handle`] clones; the `Runtime` stays in the
 ///    `OnceLock` for the process lifetime.
 ///
-/// Dial / RPC use [`Handle::block_on`] from OS threads (pipe pool). Do not dial
-/// on an already-entered Tokio worker (nested runtime panic).
+/// Sync dial / `Handle::block_on` must not run on an already-entered Tokio worker
+/// (nested runtime panic). Prefer [`GrpcBookie::add_entry_await`] on the caller runtime.
 fn shared_rt() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get().saturating_mul(4).max(64))
-            .unwrap_or(64);
+        // ≤ 1×CPU workers + ≤ 2×CPU blocking; never inflate for sync-bridge flood.
+        let cpus = crate::blocking_pool::cpu_count();
+        let workers = cpus.max(1);
+        let blocking = crate::blocking_pool::max_os_workers();
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
+            .max_blocking_threads(blocking)
             .thread_name("ol-grpc-bookie")
             .enable_all()
             .build()
@@ -129,16 +133,116 @@ impl GrpcBookie {
         &self.inner.addr
     }
 
+    /// Clone the multiplexed channel (brief std mutex; never held across await).
+    fn channel_clone(&self) -> Channel {
+        self.inner
+            .channel
+            .lock()
+            .expect("grpc bookie channel")
+            .clone()
+    }
+
+    /// Replace the cached channel after a transport failure (brief std mutex).
+    fn store_channel(&self, ch: Channel) {
+        *self.inner.channel.lock().expect("grpc bookie channel") = ch;
+    }
+
+    /// Await tonic `AddEntry` on the **caller’s** runtime (no `block_on`).
+    ///
+    /// Steps:
+    /// 1. Clone the cached HTTP/2 channel and issue `AddEntry`.
+    /// 2. On transport failure, reconnect with [`connect_channel`], store, retry once.
+    /// 3. Map gRPC / BookieError status to [`Error`].
+    ///
+    /// Prefer this over sync [`Bookie::add_entry`] on the produce hot path.
+    pub async fn add_entry_await(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Vec<u8>,
+        master_key: Vec<u8>,
+    ) -> Result<()> {
+        self.rpc_await(|mut c| {
+            let req = Request::new(AddEntryRequest {
+                ledger_id,
+                entry_id,
+                lac,
+                payload: payload.clone(),
+                master_key: master_key.clone(),
+            });
+            async move { c.add_entry(req).await.map(|_| ()) }
+        })
+        .await
+    }
+
+    /// Await tonic `RecoveryAddEntry` on the caller’s runtime.
+    pub async fn recovery_add_entry_await(
+        &self,
+        ledger_id: LedgerId,
+        entry_id: EntryId,
+        lac: i64,
+        payload: Vec<u8>,
+        master_key: Vec<u8>,
+    ) -> Result<()> {
+        self.rpc_await(|mut c| {
+            let req = Request::new(RecoveryAddEntryRequest {
+                ledger_id,
+                entry_id,
+                lac,
+                payload: payload.clone(),
+                master_key: master_key.clone(),
+            });
+            async move { c.recovery_add_entry(req).await.map(|_| ()) }
+        })
+        .await
+    }
+
+    /// Await tonic `ReadEntry` on the caller’s runtime.
+    pub async fn read_entry_await(&self, ledger_id: LedgerId, entry_id: EntryId) -> Result<Entry> {
+        let resp = self
+            .rpc_await(|mut c| {
+                let req = Request::new(ReadEntryRequest {
+                    ledger_id,
+                    entry_id,
+                });
+                async move { c.read_entry(req).await }
+            })
+            .await?;
+        let e = resp
+            .into_inner()
+            .entry
+            .ok_or_else(|| Error::Internal("empty ReadEntryResponse".into()))?;
+        Ok(entry_from_pb(e))
+    }
+
+    /// Run one unary RPC with one reconnect retry on transport errors.
+    ///
+    /// `make` builds a future from a fresh [`BookieClient`] (channel clone). The
+    /// future is awaited on the caller runtime — never via [`Handle::block_on`].
+    async fn rpc_await<T, Fut, F>(&self, mut make: F) -> Result<T>
+    where
+        F: FnMut(BookieClient<Channel>) -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, Status>>,
+    {
+        match make(BookieClient::new(self.channel_clone())).await {
+            Ok(v) => return Ok(v),
+            Err(status) if is_transport_err(&status) => {}
+            Err(status) => return Err(map_status(status)),
+        }
+        let ch = connect_channel(&self.inner.addr, self.inner.timeout).await?;
+        self.store_channel(ch.clone());
+        make(BookieClient::new(ch))
+            .await
+            .map_err(map_status)
+    }
+
+    /// Sync RPC helper: `block_on` the async op on the shared handle (non-Tokio edges).
     fn call<T>(
         &self,
         mut op: impl FnMut(&mut BookieClient<Channel>) -> std::result::Result<T, Status>,
     ) -> Result<T> {
-        let cached = self
-            .inner
-            .channel
-            .lock()
-            .expect("grpc bookie channel")
-            .clone();
+        let cached = self.channel_clone();
         match op(&mut BookieClient::new(cached)) {
             Ok(v) => return Ok(v),
             Err(status) if is_transport_err(&status) => {}
@@ -148,14 +252,15 @@ impl GrpcBookie {
             .inner
             .handle
             .block_on(connect_channel(&self.inner.addr, self.inner.timeout))?;
-        *self.inner.channel.lock().expect("grpc bookie channel") = ch.clone();
+        self.store_channel(ch.clone());
         op(&mut BookieClient::new(ch)).map_err(map_status)
     }
 
+    /// Run sync bookie work on the shared runtime's **blocking** pool (≤ `2×CPU`).
+    ///
+    /// Avoids unbounded `thread::spawn` per callback (BookieAsync cold path).
     fn spawn_done(&self, done: Done, work: impl FnOnce() -> Result<()> + Send + 'static) {
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
+        self.inner.handle.spawn_blocking(move || {
             done(work());
         });
     }
@@ -172,6 +277,10 @@ pub fn dial_bookie_with_options(addr: impl Into<String>, opts: DialOptions) -> R
 }
 
 impl Bookie for GrpcBookie {
+    fn as_any(&self) -> &dyn StdAny {
+        self
+    }
+
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         let master_key = master_key.to_vec();
         self.call(|c| {
@@ -383,13 +492,9 @@ impl BookieAsync for GrpcBookie {
 
     fn read_entry_async(&self, ledger_id: LedgerId, entry_id: EntryId, done: EntryDone) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
-            match this.read_entry(ledger_id, entry_id) {
-                Ok(e) => done(e, Ok(())),
-                Err(err) => done(Entry::new(0, 0, -1, Vec::new()), Err(err)),
-            }
+        self.inner.handle.spawn_blocking(move || match this.read_entry(ledger_id, entry_id) {
+            Ok(e) => done(e, Ok(())),
+            Err(err) => done(Entry::new(0, 0, -1, Vec::new()), Err(err)),
         });
     }
 
@@ -401,9 +506,7 @@ impl BookieAsync for GrpcBookie {
         done: EntriesDone,
     ) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
+        self.inner.handle.spawn_blocking(move || {
             match this.read_entries(ledger_id, from_entry_id, max) {
                 Ok(e) => done(e, Ok(())),
                 Err(err) => done(Vec::new(), Err(err)),
@@ -413,13 +516,9 @@ impl BookieAsync for GrpcBookie {
 
     fn list_entries_async(&self, ledger_id: LedgerId, done: IDsDone) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
-            match this.list_entries(ledger_id) {
-                Ok(ids) => done(ids, Ok(())),
-                Err(err) => done(Vec::new(), Err(err)),
-            }
+        self.inner.handle.spawn_blocking(move || match this.list_entries(ledger_id) {
+            Ok(ids) => done(ids, Ok(())),
+            Err(err) => done(Vec::new(), Err(err)),
         });
     }
 
@@ -439,38 +538,32 @@ impl BookieAsync for GrpcBookie {
 
     fn read_last_confirmed_async(&self, ledger_id: LedgerId, done: Int64Done) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
-            match this.read_last_confirmed(ledger_id) {
+        self.inner
+            .handle
+            .spawn_blocking(move || match this.read_last_confirmed(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(0, Err(err)),
-            }
-        });
+            });
     }
 
     fn last_entry_id_async(&self, ledger_id: LedgerId, done: Int64Done) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
-            match this.last_entry_id(ledger_id) {
+        self.inner
+            .handle
+            .spawn_blocking(move || match this.last_entry_id(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(0, Err(err)),
-            }
-        });
+            });
     }
 
     fn is_fenced_async(&self, ledger_id: LedgerId, done: BoolDone) {
         let this = self.clone();
-        let inner = Arc::clone(&self.inner);
-        std::thread::spawn(move || {
-            let _enter = inner.handle.enter();
-            match this.is_fenced(ledger_id) {
+        self.inner
+            .handle
+            .spawn_blocking(move || match this.is_fenced(ledger_id) {
                 Ok(v) => done(v, Ok(())),
                 Err(err) => done(false, Err(err)),
-            }
-        });
+            });
     }
 
     fn delete_ledger_async(&self, ledger_id: LedgerId, done: Done) {

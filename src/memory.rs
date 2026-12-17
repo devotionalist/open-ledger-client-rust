@@ -3,6 +3,7 @@
 //! Not durable. Use it in tests and single-process embeds. Production points
 //! [`crate::GrpcBookie`] at openledgerd.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
@@ -39,6 +40,10 @@ impl MemoryBookie {
 }
 
 impl Bookie for MemoryBookie {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
     fn create_ledger(&self, ledger_id: LedgerId, master_key: &[u8]) -> Result<()> {
         require_key(master_key)?;
         self.with_mut(|ledgers| match ledgers.get(&ledger_id) {
