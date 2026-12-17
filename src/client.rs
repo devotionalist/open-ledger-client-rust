@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
+use bytes::Bytes;
 use tokio::sync::Semaphore;
 
 use crate::blocking_pool;
@@ -66,8 +67,8 @@ async fn add_entry_on_bookie(
     ledger_id: LedgerId,
     entry_id: EntryId,
     lac: i64,
-    payload: Vec<u8>,
-    master_key: Vec<u8>,
+    payload: Bytes,
+    master_key: Bytes,
 ) -> Result<()> {
     if let Some(g) = bookie.as_any().downcast_ref::<GrpcBookie>() {
         let g = g.clone();
@@ -219,17 +220,19 @@ fn race_write_acks(
 ///
 /// Steps:
 /// 1. Await one [`qw_tail_sem`] permit (shared with the sync bridge).
-/// 2. `tokio::spawn` one task per write-set bookie running [`add_entry_on_bookie`].
-/// 3. Collect via mpsc until `Qa` or hard error; return without joining Qw tails.
-/// 4. Permit stays alive in task [`Arc`]s until the last replica completes.
+/// 2. Wrap payload / master_key once as [`Bytes`] so per-replica fanout clones are
+///    refcount bumps (prost still copies into `Vec` at the request boundary).
+/// 3. `tokio::spawn` one task per write-set bookie running [`add_entry_on_bookie`].
+/// 4. Collect via mpsc until `Qa` or hard error; return without joining Qw tails.
+/// 5. Permit stays alive in task [`Arc`]s until the last replica completes.
 async fn race_write_acks_async(
     bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
     targets: &[BookieId],
     ledger_id: LedgerId,
     entry_id: EntryId,
     lac: i64,
-    payload: Vec<u8>,
-    master_key: Vec<u8>,
+    payload: Bytes,
+    master_key: Bytes,
     qa: usize,
 ) -> Result<usize> {
     let present: Vec<(BookieId, Arc<dyn Bookie>)> = targets
@@ -484,8 +487,8 @@ pub async fn append_entry_async(
         meta.ledger_id,
         entry_id,
         lac,
-        payload.to_vec(),
-        meta.master_key.clone(),
+        Bytes::copy_from_slice(payload),
+        Bytes::copy_from_slice(&meta.master_key),
         meta.quorum.qa as usize,
     )
     .await

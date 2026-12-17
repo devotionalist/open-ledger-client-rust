@@ -113,3 +113,10 @@ pub fn schedule_pipe_job(job: impl FnOnce() + Send + 'static) -> bool {
 pub fn schedule_rpc_job(job: impl FnOnce() + Send + 'static) -> bool {
     rpc_pool().send(Box::new(job)).is_ok()
 }
+
+/// Schedule `job` on the RPC bridge; if the pool is closed, run it inline.
+pub fn run_on_rpc_pool(job: impl FnOnce() + Send + 'static) {
+    if let Err(err) = rpc_pool().send(Box::new(job)) {
+        (err.0)();
+    }
+}

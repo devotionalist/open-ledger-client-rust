@@ -11,6 +11,7 @@ use std::any::Any as StdAny;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use bytes::Bytes;
 use prost::Message;
 use prost_types::Any;
 use tokio::runtime::{Handle, Runtime};
@@ -151,8 +152,10 @@ impl GrpcBookie {
     ///
     /// Steps:
     /// 1. Clone the cached HTTP/2 channel and issue `AddEntry`.
-    /// 2. On transport failure, reconnect with [`connect_channel`], store, retry once.
-    /// 3. Map gRPC / BookieError status to [`Error`].
+    /// 2. Materialize prost `Vec` from shared [`Bytes`] once per attempt (refcount
+    ///    clones across replicas / reconnect stay cheap until this boundary).
+    /// 3. On transport failure, reconnect with [`connect_channel`], store, retry once.
+    /// 4. Map gRPC / BookieError status to [`Error`].
     ///
     /// Prefer this over sync [`Bookie::add_entry`] on the produce hot path.
     pub async fn add_entry_await(
@@ -160,16 +163,16 @@ impl GrpcBookie {
         ledger_id: LedgerId,
         entry_id: EntryId,
         lac: i64,
-        payload: Vec<u8>,
-        master_key: Vec<u8>,
+        payload: Bytes,
+        master_key: Bytes,
     ) -> Result<()> {
         self.rpc_await(|mut c| {
             let req = Request::new(AddEntryRequest {
                 ledger_id,
                 entry_id,
                 lac,
-                payload: payload.clone(),
-                master_key: master_key.clone(),
+                payload: payload.to_vec(),
+                master_key: master_key.to_vec(),
             });
             async move { c.add_entry(req).await.map(|_| ()) }
         })
@@ -182,16 +185,16 @@ impl GrpcBookie {
         ledger_id: LedgerId,
         entry_id: EntryId,
         lac: i64,
-        payload: Vec<u8>,
-        master_key: Vec<u8>,
+        payload: Bytes,
+        master_key: Bytes,
     ) -> Result<()> {
         self.rpc_await(|mut c| {
             let req = Request::new(RecoveryAddEntryRequest {
                 ledger_id,
                 entry_id,
                 lac,
-                payload: payload.clone(),
-                master_key: master_key.clone(),
+                payload: payload.to_vec(),
+                master_key: master_key.to_vec(),
             });
             async move { c.recovery_add_entry(req).await.map(|_| ()) }
         })

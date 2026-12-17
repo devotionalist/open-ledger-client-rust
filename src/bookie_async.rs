@@ -254,7 +254,7 @@ impl<A: BookieAsync + 'static> Bookie for SyncBookie<A> {
     }
 }
 
-/// Wrap a sync [`Bookie`] as [`BookieAsync`] (schedules work on a detached thread).
+/// Wrap a sync [`Bookie`] as [`BookieAsync`] (schedules on the capped RPC OS bridge).
 pub struct AsyncFromSync<B: Bookie + 'static> {
     inner: std::sync::Arc<B>,
 }
@@ -271,13 +271,18 @@ impl<B: Bookie + 'static> AsyncFromSync<B> {
     pub fn from_arc(inner: std::sync::Arc<B>) -> Self {
         Self { inner }
     }
+
+    /// Run `work` on the process RPC bridge (≤ `2×CPU`); inline if the pool is closed.
+    fn spawn_cb(work: impl FnOnce() + Send + 'static) {
+        crate::blocking_pool::run_on_rpc_pool(work);
+    }
 }
 
 impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
     fn create_ledger_async(&self, ledger_id: LedgerId, master_key: &[u8], done: Done) {
         let b = std::sync::Arc::clone(&self.inner);
         let key = master_key.to_vec();
-        std::thread::spawn(move || done(b.create_ledger(ledger_id, &key)));
+        Self::spawn_cb(move || done(b.create_ledger(ledger_id, &key)));
     }
 
     fn add_entry_async(
@@ -292,7 +297,7 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
         let b = std::sync::Arc::clone(&self.inner);
         let payload = payload.to_vec();
         let key = master_key.to_vec();
-        std::thread::spawn(move || done(b.add_entry(ledger_id, entry_id, lac, &payload, &key)));
+        Self::spawn_cb(move || done(b.add_entry(ledger_id, entry_id, lac, &payload, &key)));
     }
 
     fn recovery_add_entry_async(
@@ -307,14 +312,14 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
         let b = std::sync::Arc::clone(&self.inner);
         let payload = payload.to_vec();
         let key = master_key.to_vec();
-        std::thread::spawn(move || {
+        Self::spawn_cb(move || {
             done(b.recovery_add_entry(ledger_id, entry_id, lac, &payload, &key))
         });
     }
 
     fn read_entry_async(&self, ledger_id: LedgerId, entry_id: EntryId, done: EntryDone) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.read_entry(ledger_id, entry_id) {
+        Self::spawn_cb(move || match b.read_entry(ledger_id, entry_id) {
             Ok(e) => done(e, Ok(())),
             Err(err) => done(Entry::new(0, 0, -1, Vec::new()), Err(err)),
         });
@@ -328,7 +333,7 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
         done: EntriesDone,
     ) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.read_entries(ledger_id, from_entry_id, max) {
+        Self::spawn_cb(move || match b.read_entries(ledger_id, from_entry_id, max) {
             Ok(e) => done(e, Ok(())),
             Err(err) => done(Vec::new(), Err(err)),
         });
@@ -336,7 +341,7 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
 
     fn list_entries_async(&self, ledger_id: LedgerId, done: IDsDone) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.list_entries(ledger_id) {
+        Self::spawn_cb(move || match b.list_entries(ledger_id) {
             Ok(ids) => done(ids, Ok(())),
             Err(err) => done(Vec::new(), Err(err)),
         });
@@ -345,18 +350,18 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
     fn fence_ledger_async(&self, ledger_id: LedgerId, master_key: &[u8], done: Done) {
         let b = std::sync::Arc::clone(&self.inner);
         let key = master_key.to_vec();
-        std::thread::spawn(move || done(b.fence_ledger(ledger_id, &key)));
+        Self::spawn_cb(move || done(b.fence_ledger(ledger_id, &key)));
     }
 
     fn set_explicit_lac_async(&self, ledger_id: LedgerId, lac: i64, master_key: &[u8], done: Done) {
         let b = std::sync::Arc::clone(&self.inner);
         let key = master_key.to_vec();
-        std::thread::spawn(move || done(b.set_explicit_lac(ledger_id, lac, &key)));
+        Self::spawn_cb(move || done(b.set_explicit_lac(ledger_id, lac, &key)));
     }
 
     fn read_last_confirmed_async(&self, ledger_id: LedgerId, done: Int64Done) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.read_last_confirmed(ledger_id) {
+        Self::spawn_cb(move || match b.read_last_confirmed(ledger_id) {
             Ok(v) => done(v, Ok(())),
             Err(err) => done(0, Err(err)),
         });
@@ -364,7 +369,7 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
 
     fn last_entry_id_async(&self, ledger_id: LedgerId, done: Int64Done) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.last_entry_id(ledger_id) {
+        Self::spawn_cb(move || match b.last_entry_id(ledger_id) {
             Ok(v) => done(v, Ok(())),
             Err(err) => done(0, Err(err)),
         });
@@ -372,7 +377,7 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
 
     fn is_fenced_async(&self, ledger_id: LedgerId, done: BoolDone) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || match b.is_fenced(ledger_id) {
+        Self::spawn_cb(move || match b.is_fenced(ledger_id) {
             Ok(v) => done(v, Ok(())),
             Err(err) => done(false, Err(err)),
         });
@@ -380,6 +385,6 @@ impl<B: Bookie + 'static> BookieAsync for AsyncFromSync<B> {
 
     fn delete_ledger_async(&self, ledger_id: LedgerId, done: Done) {
         let b = std::sync::Arc::clone(&self.inner);
-        std::thread::spawn(move || done(b.delete_ledger(ledger_id)));
+        Self::spawn_cb(move || done(b.delete_ledger(ledger_id)));
     }
 }
