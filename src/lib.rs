@@ -6,6 +6,7 @@
 
 #![deny(missing_docs)]
 
+mod blocking_pool;
 mod bookie;
 mod bookie_async;
 mod client;
@@ -36,7 +37,11 @@ pub use registry::{
     parse_bookie_info_json, BookieInfo as RegistryBookieInfo, BookieRegistry, MemoryBookieRegistry,
 };
 pub use types::{BookieId, Ensemble, Entry, EntryId, Fragment, LedgerId, MetaState, Quorum};
-pub use writer::{schedule_pipe_job, PipelineWriter};
+pub use blocking_pool::{
+    default_pipe_workers, default_rpc_workers, schedule_pipe_job, schedule_rpc_job, ENV_PIPE_WORKERS,
+    ENV_RPC_WORKERS,
+};
+pub use writer::PipelineWriter;
 
 /// Bookie registry wire types and key constants.
 pub mod bookie_registry {

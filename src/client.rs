@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use crate::blocking_pool::{self, default_pipe_workers};
 use crate::bookie::Bookie;
 use crate::distribution::{fragment_for, write_quorum_covered, write_set};
 use crate::error::{Error, Result};
@@ -20,9 +21,9 @@ const ENV_QW_TAIL: &str = "OPENLEDGER_QW_TAIL";
 
 /// Caps in-flight write-set fanouts whose Qw tails may outlive Qa return.
 ///
-/// Acquire before spawning AddEntry workers; release when the last worker of that
-/// fanout finishes. Matches pipe-pool sizing by default (`max(128, 4×CPU)`) so
-/// early Qa return cannot flood bookies the way an unbounded race pool did.
+/// Acquire before scheduling AddEntry workers; release when the last worker of that
+/// fanout finishes. Default matches pipe workers (`max(128, 4×CPU)`) so early Qa
+/// return cannot flood bookies the way an unbounded race pool did.
 struct QwTailGate {
     max: usize,
     inflight: Mutex<usize>,
@@ -55,12 +56,6 @@ impl QwTailGate {
     }
 }
 
-fn default_qw_tail_slots() -> usize {
-    std::thread::available_parallelism()
-        .map(|p| p.get().saturating_mul(4).max(128))
-        .unwrap_or(128)
-}
-
 fn qw_tail_gate() -> &'static QwTailGate {
     static GATE: OnceLock<QwTailGate> = OnceLock::new();
     GATE.get_or_init(|| {
@@ -68,38 +63,8 @@ fn qw_tail_gate() -> &'static QwTailGate {
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(default_qw_tail_slots);
+            .unwrap_or_else(default_pipe_workers);
         QwTailGate::new(max)
-    })
-}
-
-type QwAckJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Shared workers for per-bookie AddEntry (avoids one `thread::spawn` per replica).
-fn qw_ack_pool() -> &'static std::sync::mpsc::Sender<QwAckJob> {
-    static POOL: OnceLock<std::sync::mpsc::Sender<QwAckJob>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<QwAckJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        // Enough workers to run Qw fanouts in parallel with the pipe pool.
-        let n = default_qw_tail_slots().saturating_mul(2).max(128);
-        for i in 0..n {
-            let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("ol-qw-ack-{i}"))
-                .spawn(move || loop {
-                    let job = {
-                        let guard = rx.lock().expect("qw ack pool rx");
-                        guard.recv()
-                    };
-                    match job {
-                        Ok(job) => job(),
-                        Err(_) => break,
-                    }
-                })
-                .expect("spawn qw ack pool worker");
-        }
-        tx
     })
 }
 
@@ -191,8 +156,9 @@ fn parallel_race_join<T: Send, R>(
 ///
 /// Steps:
 /// 1. Acquire one [`QwTailGate`] slot (blocks when too many fanouts still have open Qw RPCs).
-/// 2. Schedule one job per write-set bookie on [`qw_ack_pool`]; each runs `op`, sends the
-///    result, and the last finisher releases the gate slot.
+/// 2. Schedule one job per write-set bookie on the **RPC** pool (not the pipe pool — nested
+///    wait on one pool deadlocks); each runs `op`, sends the result, and the last finisher
+///    releases the gate slot.
 /// 3. Collect replies until `Qa` acks or a hard error (`Conflict` / `Unauthorized`).
 /// 4. On Qa success or hard error, **return immediately** — do not join slow Qw tails.
 /// 5. Soft errors / `Fenced` keep collecting; if every reply arrives without Qa, map to
@@ -227,26 +193,22 @@ fn race_write_acks(
 
     let (tx, rx) = mpsc::channel();
     let op = Arc::new(op);
-    let pool = qw_ack_pool();
     for (i, (id, bookie)) in present.into_iter().enumerate() {
         let tx = tx.clone();
         let op = Arc::clone(&op);
         let release_gate = Arc::clone(&release_gate);
-        if pool
-            .send(Box::new(move || {
-                let res = op(bookie.as_ref());
-                let _ = tx.send((id, res));
-                release_gate();
-            }))
-            .is_err()
-        {
+        if !blocking_pool::schedule_rpc_job(move || {
+            let res = op(bookie.as_ref());
+            let _ = tx.send((id, res));
+            release_gate();
+        }) {
             // Never-scheduled workers will not release; account for them here.
             for _ in i..launched {
                 if outstanding.fetch_sub(1, Ordering::AcqRel) == 1 {
                     qw_tail_gate().release();
                 }
             }
-            return Err(Error::Internal("qw ack pool closed".into()));
+            return Err(Error::Internal("rpc worker pool closed".into()));
         }
     }
     drop(tx);

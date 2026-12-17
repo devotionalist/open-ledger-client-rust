@@ -1,13 +1,13 @@
 //! Pipelined ledger writer with pending-add / ensemble-change reconciliation (BK #4924).
 //!
 //! Prefer [`PipelineWriter`] so one client can fill bookie journal batches: [`PipelineWriter::submit`]
-//! schedules the write-set append on a **shared worker pool** (not one OS thread per entry);
-//! [`PipelineWriter::confirm`] joins Qa.
+//! schedules the write-set append on the shared **pipe** pool (not one OS thread per entry);
+//! [`PipelineWriter::confirm`] joins Qa. See [`crate::blocking_pool`].
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
+use crate::blocking_pool;
 use crate::bookie::Bookie;
 use crate::client::{
     advance_lac, append_entry, change_ensemble, close_ledger, create_ledger_on_ensemble,
@@ -16,60 +16,6 @@ use crate::client::{
 use crate::error::{Error, Result};
 use crate::meta::{LedgerMeta, LedgerMetaStore};
 use crate::types::{BookieId, Ensemble, EntryId, LedgerId, MetaState, Quorum};
-
-type PipeJob = Box<dyn FnOnce() + Send + 'static>;
-
-/// Process-wide worker pool for [`PipelineWriter::submit`].
-///
-/// Sized for remote gRPC waits (many in-flight adds block on bookie RTT): roughly
-/// `max(128, 4×CPU)`. Too large floods bookie journals; too small caps QPS.
-fn pipe_pool() -> &'static Sender<PipeJob> {
-    static POOL: OnceLock<Sender<PipeJob>> = OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = mpsc::channel::<PipeJob>();
-        let rx = Arc::new(Mutex::new(rx));
-        let n = std::thread::available_parallelism()
-            .map(|p| p.get().saturating_mul(4).max(128))
-            .unwrap_or(128);
-        for i in 0..n {
-            let rx = Arc::clone(&rx);
-            std::thread::Builder::new()
-                .name(format!("ol-client-pipe-{i}"))
-                .spawn(move || {
-                    // Hold the recv mutex only while taking a job — never across
-                    // `job()` (bookie gRPC), or the pool collapses to one worker.
-                    loop {
-                        let job = {
-                            let guard = rx.lock().expect("pipe pool rx");
-                            guard.recv()
-                        };
-                        match job {
-                            Ok(job) => job(),
-                            Err(_) => break,
-                        }
-                    }
-                })
-                .expect("spawn pipe pool worker");
-        }
-        tx
-    })
-}
-
-/// Run `job` on the shared pipeline worker pool (same pool as [`PipelineWriter::submit`]).
-///
-/// Use this from async adapters that already own entry-id / LAC state and only need
-/// the write-set append off the Tokio worker — without spawning one OS thread per entry.
-///
-/// Steps:
-/// 1. Box `job` and send it on the process-wide pipe pool channel.
-/// 2. A pool worker pops and runs it (blocking gRPC/bookie I/O is expected).
-///
-/// Returns `Internal` if the pool channel is closed.
-pub fn schedule_pipe_job(job: impl FnOnce() + Send + 'static) -> Result<()> {
-    pipe_pool()
-        .send(Box::new(job))
-        .map_err(|_| Error::Internal("pipeline worker pool closed".into()))
-}
 
 /// One-shot result cell filled by a pipe-pool job; join via [`PipeSlot::wait`].
 struct PipeSlot<T> {
@@ -185,11 +131,11 @@ impl<'a> PipelineWriter<'a> {
         let payload = payload.to_vec();
         let slot = Arc::new(PipeSlot::new());
         let slot_job = Arc::clone(&slot);
-        pipe_pool()
-            .send(Box::new(move || {
-                slot_job.set(append_entry(&bookies, &meta, entry_id, lac, &payload));
-            }))
-            .map_err(|_| Error::Internal("pipeline worker pool closed".into()))?;
+        if !blocking_pool::schedule_pipe_job(move || {
+            slot_job.set(append_entry(&bookies, &meta, entry_id, lac, &payload));
+        }) {
+            return Err(Error::Internal("pipeline worker pool closed".into()));
+        }
         self.inflight.insert(entry_id, slot);
         Ok(entry_id)
     }
