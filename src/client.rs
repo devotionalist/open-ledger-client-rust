@@ -509,6 +509,116 @@ pub fn read_entry(
     }
 }
 
+/// Async [`read_entry`]: fan out ReadEntry on the write set; one matching copy is enough.
+///
+/// Steps:
+/// 1. Resolve the write-set for `entry_id`.
+/// 2. Concurrently read each present bookie via [`read_entry_on_bookie`] (true gRPC await
+///    when the replica is [`GrpcBookie`]; otherwise `spawn_blocking`).
+/// 3. Merge replies with the same presence / conflict / absence rules as [`probe_entry`].
+///
+/// Returns [`Error::NoSuchEntry`] when every reachable replica reports absence.
+pub async fn read_entry_async(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    meta: &LedgerMeta,
+    entry_id: EntryId,
+) -> Result<Entry> {
+    match probe_entry_async(bookies, meta, entry_id).await? {
+        Some(entry) => Ok(entry),
+        None => Err(Error::NoSuchEntry {
+            ledger_id: meta.ledger_id,
+            entry_id,
+        }),
+    }
+}
+
+/// ReadEntry on one bookie: await tonic when [`GrpcBookie`], else `spawn_blocking`.
+///
+/// Steps:
+/// 1. Downcast to [`GrpcBookie`] via [`Bookie::as_any`].
+/// 2. If grpc → [`GrpcBookie::read_entry_await`] on the caller runtime.
+/// 3. Else run [`Bookie::read_entry`] on the blocking pool.
+async fn read_entry_on_bookie(
+    bookie: Arc<dyn Bookie>,
+    ledger_id: LedgerId,
+    entry_id: EntryId,
+) -> Result<Entry> {
+    if let Some(g) = bookie.as_any().downcast_ref::<GrpcBookie>() {
+        let g = g.clone();
+        g.read_entry_await(ledger_id, entry_id).await
+    } else {
+        tokio::task::spawn_blocking(move || bookie.read_entry(ledger_id, entry_id))
+            .await
+            .map_err(|e| Error::Internal(format!("read_entry blocking join: {e}")))?
+    }
+}
+
+/// Async counterpart of [`probe_entry`] without fence (consume hot path).
+async fn probe_entry_async(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    meta: &LedgerMeta,
+    entry_id: EntryId,
+) -> Result<Option<Entry>> {
+    let targets = write_set(
+        &fragment_for(meta, entry_id)?.ensemble,
+        meta.quorum.qw,
+        entry_id,
+    )?;
+    let mut missing = 0usize;
+    let mut handles = Vec::with_capacity(targets.len());
+    for id in &targets {
+        match bookies.get(id) {
+            Some(b) => {
+                let bookie = Arc::clone(b);
+                let ledger_id = meta.ledger_id;
+                handles.push(tokio::spawn(async move {
+                    read_entry_on_bookie(bookie, ledger_id, entry_id).await
+                }));
+            }
+            None => missing += 1,
+        }
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        results.push(
+            h.await
+                .map_err(|e| Error::Internal(format!("read_entry join: {e}")))?,
+        );
+    }
+    let mut found: Option<Entry> = None;
+    let mut any_down = missing > 0;
+    let mut any_absence = false;
+    if results.len() + missing < targets.len() {
+        any_down = true;
+    }
+    for res in results {
+        match res {
+            Ok(entry) => {
+                if let Some(previous) = &found {
+                    if previous.payload != entry.payload {
+                        return Err(Error::Conflict {
+                            ledger_id: meta.ledger_id,
+                            entry_id,
+                        });
+                    }
+                } else {
+                    found = Some(entry);
+                }
+            }
+            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(meta.ledger_id)),
+            Err(Error::NoSuchEntry { .. } | Error::NotFound(_)) => any_absence = true,
+            Err(_) => any_down = true,
+        }
+    }
+    if found.is_some() {
+        return Ok(found);
+    }
+    if any_down || !any_absence {
+        return Err(Error::NotEnoughBookies);
+    }
+    Ok(None)
+}
+
 /// Append a fragment while metadata is OPEN. Does not create the ledger on new bookies.
 pub fn change_ensemble(
     metas: &dyn LedgerMetaStore,
