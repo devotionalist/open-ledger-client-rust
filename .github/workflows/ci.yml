@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # Pin LTS: ubuntu-latest can land on resolute (26.04) where the preinstalled
+    # Microsoft packages.microsoft.com apt source returns 403 and breaks apt-get.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      # build.rs compiles proto/bookie/v1 with prost; bare runners lack protoc.
+      - name: Install protoc
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list \
+            /etc/apt/sources.list.d/azure-cli.list || true
+          sudo apt-get update
+          sudo apt-get install -y protobuf-compiler
+      - name: Test
+        run: cargo test

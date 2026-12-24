@@ -130,13 +130,9 @@ fn main() {
         }
         let _ = w.close();
     } else {
-        let refs: HashMap<_, _> = bookies
-            .iter()
-            .map(|(id, b)| (id.clone(), b.as_ref() as &dyn Bookie))
-            .collect();
         let mut w = LedgerWriter::create(
             &metas,
-            &refs,
+            bookies.as_ref(),
             ledger_id,
             quorum,
             args.ids.clone(),

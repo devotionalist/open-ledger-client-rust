@@ -1,6 +1,8 @@
 # open-ledger-client-rust
 
-open-ledger 的 Rust 客户端，与 [open-ledger-client-go](../open-ledger-client-go) / [open-ledger-client-java](../open-ledger-client-java) / [open-ledger-client-ts](../open-ledger-client-ts) 同一套 quorum 规则。
+[![ci](https://github.com/devotionalist/open-ledger-client-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/devotionalist/open-ledger-client-rust/actions/workflows/ci.yml?query=branch%3Amain)
+
+open-ledger 的 Rust 客户端，与 [open-ledger-client-go](../open-ledger-client-go) 同一套 quorum 规则。
 
 Bookie 只存 entry。本库负责选 write quorum、等 Qa、fence coverage、向前读修并 CAS `CLOSED`。
 
