@@ -471,6 +471,26 @@ pub async fn append_entry_async(
     lac: i64,
     payload: &[u8],
 ) -> Result<usize> {
+    append_entry_bytes(
+        bookies,
+        meta,
+        entry_id,
+        lac,
+        Bytes::copy_from_slice(payload),
+    )
+    .await
+}
+
+/// Same as [`append_entry_async`] but the payload is already a shared [`Bytes`] buffer.
+///
+/// Steps: same as [`append_entry_async`]; replica fanout clones `payload` by refcount.
+pub async fn append_entry_bytes(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    meta: &LedgerMeta,
+    entry_id: EntryId,
+    lac: i64,
+    payload: Bytes,
+) -> Result<usize> {
     if meta.state != MetaState::Open {
         return Err(Error::InvalidArgument(
             "append requires ledger metadata OPEN".into(),
@@ -487,7 +507,7 @@ pub async fn append_entry_async(
         meta.ledger_id,
         entry_id,
         lac,
-        Bytes::copy_from_slice(payload),
+        payload,
         Bytes::copy_from_slice(&meta.master_key),
         meta.quorum.qa as usize,
     )
@@ -529,6 +549,157 @@ pub async fn read_entry_async(
             ledger_id: meta.ledger_id,
             entry_id,
         }),
+    }
+}
+
+/// Async range read: contiguous prefix starting at `from_entry_id`, at most `max` entries.
+///
+/// Steps:
+/// 1. Return an empty vec when `max == 0`.
+/// 2. Collect every ensemble member covering `[from, from+max)` so striping cannot
+///    hide an entry that lives on a later write-set bookie.
+/// 3. Fan out [`read_entries_on_bookie`] (true gRPC await when the replica is
+///    [`GrpcBookie`]; otherwise `spawn_blocking`).
+/// 4. Merge by `entry_id`; a payload mismatch is [`Error::Conflict`].
+/// 5. Walk the contiguous prefix from `from_entry_id` and stop at the first missing id.
+///
+/// When the prefix is empty:
+/// - every write-set replica of `from_entry_id` confirmed absence → empty vec
+/// - any replica down or missing from `bookies` → [`Error::NotEnoughBookies`]
+///
+/// A partial prefix is returned when later ids are missing; callers that already
+/// know LastAddConfirmed may fill the remainder with [`read_entry_async`].
+pub async fn read_entries_async(
+    bookies: &HashMap<BookieId, Arc<dyn Bookie>>,
+    meta: &LedgerMeta,
+    from_entry_id: EntryId,
+    max: usize,
+) -> Result<Vec<Entry>> {
+    if max == 0 {
+        return Ok(Vec::new());
+    }
+    let last = from_entry_id.saturating_add((max as u64).saturating_sub(1));
+    let targets = range_ensemble(meta, from_entry_id, last)?;
+    let mut missing = 0usize;
+    let mut handles = Vec::with_capacity(targets.len());
+    for id in &targets {
+        match bookies.get(id) {
+            Some(b) => {
+                let bookie = Arc::clone(b);
+                let ledger_id = meta.ledger_id;
+                handles.push(tokio::spawn(async move {
+                    read_entries_on_bookie(bookie, ledger_id, from_entry_id, max).await
+                }));
+            }
+            None => missing += 1,
+        }
+    }
+    let mut results = Vec::with_capacity(handles.len());
+    for h in handles {
+        results.push(
+            h.await
+                .map_err(|e| Error::Internal(format!("read_entries join: {e}")))?,
+        );
+    }
+    let mut merged: HashMap<EntryId, Entry> = HashMap::new();
+    let mut any_down = missing > 0;
+    let mut any_ok = false;
+    if results.len() + missing < targets.len() {
+        any_down = true;
+    }
+    for res in results {
+        match res {
+            Ok(entries) => {
+                any_ok = true;
+                for entry in entries {
+                    if entry.entry_id < from_entry_id || entry.entry_id > last {
+                        continue;
+                    }
+                    if let Some(previous) = merged.get(&entry.entry_id) {
+                        if previous.payload != entry.payload {
+                            return Err(Error::Conflict {
+                                ledger_id: meta.ledger_id,
+                                entry_id: entry.entry_id,
+                            });
+                        }
+                    } else {
+                        merged.insert(entry.entry_id, entry);
+                    }
+                }
+            }
+            Err(Error::Unauthorized(_)) => return Err(Error::Unauthorized(meta.ledger_id)),
+            Err(Error::NoSuchEntry { .. } | Error::NotFound(_)) => {}
+            Err(_) => any_down = true,
+        }
+    }
+    let mut out = Vec::with_capacity(max);
+    for i in 0..max {
+        let id = from_entry_id.saturating_add(i as u64);
+        match merged.remove(&id) {
+            Some(entry) => out.push(entry),
+            None => break,
+        }
+    }
+    if !out.is_empty() {
+        return Ok(out);
+    }
+    if any_down || !any_ok {
+        return Err(Error::NotEnoughBookies);
+    }
+    Ok(Vec::new())
+}
+
+/// Unique ensemble members that may hold any id in `[from, last]` (inclusive).
+fn range_ensemble(meta: &LedgerMeta, from: EntryId, last: EntryId) -> Result<Vec<BookieId>> {
+    if meta.fragments.is_empty() {
+        return Err(Error::InvalidArgument("ledger has no fragments".into()));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for fragment in &meta.fragments {
+        let frag_last = meta
+            .fragments
+            .iter()
+            .filter(|f| f.first_entry_id > fragment.first_entry_id)
+            .map(|f| f.first_entry_id.saturating_sub(1))
+            .min()
+            .unwrap_or(u64::MAX);
+        if frag_last < from || fragment.first_entry_id > last {
+            continue;
+        }
+        for id in &fragment.ensemble {
+            if seen.insert(id.clone()) {
+                out.push(id.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        // Range starts before the first fragment or after a malformed chain:
+        // fall back to the fragment that owns `from` so callers still probe.
+        out = fragment_for(meta, from)?.ensemble.clone();
+    }
+    Ok(out)
+}
+
+/// ReadEntries on one bookie: await tonic when [`GrpcBookie`], else `spawn_blocking`.
+///
+/// Steps:
+/// 1. Downcast to [`GrpcBookie`] via [`Bookie::as_any`].
+/// 2. If grpc → [`GrpcBookie::read_entries_await`] on the caller runtime.
+/// 3. Else run [`Bookie::read_entries`] on the blocking pool.
+async fn read_entries_on_bookie(
+    bookie: Arc<dyn Bookie>,
+    ledger_id: LedgerId,
+    from_entry_id: EntryId,
+    max: usize,
+) -> Result<Vec<Entry>> {
+    if let Some(g) = bookie.as_any().downcast_ref::<GrpcBookie>() {
+        let g = g.clone();
+        g.read_entries_await(ledger_id, from_entry_id, max).await
+    } else {
+        tokio::task::spawn_blocking(move || bookie.read_entries(ledger_id, from_entry_id, max))
+            .await
+            .map_err(|e| Error::Internal(format!("read_entries blocking join: {e}")))?
     }
 }
 
@@ -1427,6 +1598,71 @@ mod tests {
         );
         // Let the slow tail finish so the process does not leak work into other tests.
         std::thread::sleep(Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn read_entries_async_returns_contiguous_prefix() {
+        let cluster = Cluster::new(3);
+        let bookies = cluster.map_arc();
+        let metas = MemoryMetaStore::new();
+        let meta = create_open_ledger(
+            &metas,
+            &bookies,
+            9,
+            quorum(3, 3, 2),
+            cluster.ids.clone(),
+            KEY,
+        )
+        .unwrap();
+        append_entry_async(&bookies, &meta, 0, -1, b"a").await.unwrap();
+        append_entry_async(&bookies, &meta, 1, 0, b"b").await.unwrap();
+        append_entry_async(&bookies, &meta, 2, 1, b"c").await.unwrap();
+        let got = read_entries_async(&bookies, &meta, 0, 8).await.unwrap();
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[0].payload, b"a");
+        assert_eq!(got[2].payload, b"c");
+        let mid = read_entries_async(&bookies, &meta, 1, 8).await.unwrap();
+        assert_eq!(mid.len(), 2);
+        assert_eq!(mid[0].entry_id, 1);
+        let empty = read_entries_async(&bookies, &meta, 3, 4).await.unwrap();
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_entries_async_merges_striped_replicas() {
+        let cluster = Cluster::new(5);
+        let bookies = cluster.map_arc();
+        let metas = MemoryMetaStore::new();
+        let meta = create_open_ledger(
+            &metas,
+            &bookies,
+            11,
+            quorum(5, 3, 2),
+            cluster.ids.clone(),
+            KEY,
+        )
+        .unwrap();
+        for i in 0..6u64 {
+            let payload = format!("e{i}");
+            append_entry_async(&bookies, &meta, i, i as i64 - 1, payload.as_bytes())
+                .await
+                .unwrap();
+        }
+        // Qa returns before Qw tails finish; wait until every striped replica settled.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let got = read_entries_async(&bookies, &meta, 0, 8).await.unwrap();
+            if got.len() == 6 {
+                assert_eq!(got[5].payload, b"e5");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "striped range read did not see 6 entries: {}",
+                got.len()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     /// Same Qa early-return contract for [`append_entry_async`] on a Tokio runtime.

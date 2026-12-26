@@ -50,6 +50,20 @@ const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_KEEPALIVE: Duration = Duration::from_secs(30);
 const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_WINDOW: u32 = 1 << 20;
+/// Decode/encode ceiling for Bookie RPCs. Tonic defaults to 4 MiB, which rejects
+/// a `ReadEntries` window at the dispatcher prefetch byte cap (5 MiB) plus
+/// protobuf overhead, and rejects large packed BatchSend entries.
+const MAX_GRPC_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Build a Bookie client with a message-size ceiling above the default 4 MiB.
+///
+/// Steps: wrap the channel → raise decode and encode limits so range reads and
+/// large entries are not rejected as oversized frames.
+fn bookie_client(ch: Channel) -> BookieClient<Channel> {
+    BookieClient::new(ch)
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+}
 
 /// Dial knobs for [`dial_bookie_with_options`]. Zero values use defaults.
 #[derive(Debug, Clone, Default)]
@@ -219,6 +233,39 @@ impl GrpcBookie {
         Ok(entry_from_pb(e))
     }
 
+    /// Await tonic `ReadEntries` on the caller’s runtime.
+    ///
+    /// Steps:
+    /// 1. Clone the cached HTTP/2 channel and issue `ReadEntries` from `from_entry_id`.
+    /// 2. Cap `max` at `u32::MAX` for the protobuf field.
+    /// 3. Map each returned protobuf entry; skip gaps that this replica does not hold.
+    ///
+    /// Prefer this over sync [`Bookie::read_entries`] on the consume hot path.
+    pub async fn read_entries_await(
+        &self,
+        ledger_id: LedgerId,
+        from_entry_id: EntryId,
+        max: usize,
+    ) -> Result<Vec<Entry>> {
+        let max = u32::try_from(max).unwrap_or(u32::MAX);
+        let resp = self
+            .rpc_await(|mut c| {
+                let req = Request::new(ReadEntriesRequest {
+                    ledger_id,
+                    from_entry_id,
+                    max,
+                });
+                async move { c.read_entries(req).await }
+            })
+            .await?;
+        Ok(resp
+            .into_inner()
+            .entries
+            .into_iter()
+            .map(entry_from_pb)
+            .collect())
+    }
+
     /// Run one unary RPC with one reconnect retry on transport errors.
     ///
     /// `make` builds a future from a fresh [`BookieClient`] (channel clone). The
@@ -228,14 +275,14 @@ impl GrpcBookie {
         F: FnMut(BookieClient<Channel>) -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, Status>>,
     {
-        match make(BookieClient::new(self.channel_clone())).await {
+        match make(bookie_client(self.channel_clone())).await {
             Ok(v) => return Ok(v),
             Err(status) if is_transport_err(&status) => {}
             Err(status) => return Err(map_status(status)),
         }
         let ch = connect_channel(&self.inner.addr, self.inner.timeout).await?;
         self.store_channel(ch.clone());
-        make(BookieClient::new(ch))
+        make(bookie_client(ch))
             .await
             .map_err(map_status)
     }
@@ -246,7 +293,7 @@ impl GrpcBookie {
         mut op: impl FnMut(&mut BookieClient<Channel>) -> std::result::Result<T, Status>,
     ) -> Result<T> {
         let cached = self.channel_clone();
-        match op(&mut BookieClient::new(cached)) {
+        match op(&mut bookie_client(cached)) {
             Ok(v) => return Ok(v),
             Err(status) if is_transport_err(&status) => {}
             Err(status) => return Err(map_status(status)),
@@ -256,7 +303,7 @@ impl GrpcBookie {
             .handle
             .block_on(connect_channel(&self.inner.addr, self.inner.timeout))?;
         self.store_channel(ch.clone());
-        op(&mut BookieClient::new(ch)).map_err(map_status)
+        op(&mut bookie_client(ch)).map_err(map_status)
     }
 
     /// Run sync bookie work on the shared runtime's **blocking** pool (≤ `2×CPU`).
